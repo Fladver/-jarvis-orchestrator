@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import platform
 import shutil
-import subprocess
+import signal
+import sqlite3
 import sys
+import tempfile
+import threading
 
 from . import __version__
 from .models import ValidationError, normalize_definition
 
 
 MAX_DEFINITION_BYTES = 1_048_576
+MAX_PROBE_OUTPUT_BYTES = 100_000
 _MUTATIONS = frozenset({"init", "create", "start", "run", "resume", "cancel", "export"})
 _STATUS_CODES = {"accepted": 0, "failed": 1, "blocked": 2, "exhausted": 3, "cancelled": 130}
 
@@ -77,6 +82,9 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("run", "resume", "status", "cancel"):
         command = commands.add_parser(name)
         command.add_argument("run_id")
+        if name in {"run", "resume"}:
+            command.add_argument("--summary", action="store_true",
+                                 help="Emit a bounded run summary; use status for complete evidence")
     commands.add_parser("list", help="List registered runs")
     command = commands.add_parser("export", help="Export the integration diff as a patch")
     command.add_argument("run_id")
@@ -89,18 +97,28 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _probe(argv: list[str]) -> tuple[bool, str]:
+    # Use the same managed process group as workers: a broken version/help
+    # executable must not allocate unlimited memory or leave descendants.
+    from .process import run_process
+    if not sys.platform.startswith("linux"):
+        return False, "Version/help probes require Linux/WSL"
     try:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, timeout=10, check=False)
+        with tempfile.TemporaryDirectory(prefix="jarvis-doctor-") as directory:
+            result = run_process(argv, cwd=Path.cwd(), env=dict(os.environ), log_dir=directory,
+                                 timeout=10, max_output_bytes=MAX_PROBE_OUTPUT_BYTES)
+            with (Path(directory) / "stdout.log").open("rb") as output:
+                text = output.read(MAX_PROBE_OUTPUT_BYTES).decode("utf-8", errors="replace")
     except FileNotFoundError:
         return False, "Executable not found"
-    except subprocess.TimeoutExpired:
-        return False, "Version/help probe timed out"
-    except OSError:
+    except (OSError, RuntimeError):
         return False, "Could not execute version/help probe"
+    if result.output_limit:
+        return False, "Version/help probe exceeded the output limit"
+    if result.timed_out:
+        return False, "Version/help probe timed out"
     if result.returncode != 0:
         return False, f"Version/help probe exited with code {result.returncode}"
-    return True, result.stdout[:100_000]
+    return True, text
 
 
 def doctor() -> dict:
@@ -130,7 +148,7 @@ def doctor() -> dict:
 def _emit(value) -> None:
     # ASCII escaping keeps error messages JSON-safe even for an invalid input
     # containing escaped lone surrogates in unknown field names.
-    print(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
+    print(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")), flush=True)
 
 
 def _error(error: Exception, code: int) -> int:
@@ -139,7 +157,37 @@ def _error(error: Exception, code: int) -> int:
     return code
 
 
-def main(argv: list[str] | None = None) -> int:
+@contextmanager
+def _termination_interrupt():
+    """Give SIGTERM the same durable cancellation path as a single Ctrl-C."""
+    # An embedded call from another thread cannot own process signal handlers.
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def interrupted(signum, _frame):
+        # Repeated service-stop signals must not interrupt child cleanup.
+        signal.signal(signum, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _run_summary(result):
+    value = {key: result.get(key) for key in ("id", "status", "attempt_count", "usage")}
+    if result.get("error"):
+        value["error"] = str(result["error"])[:4000]
+    return value
+
+
+def _main(argv: list[str] | None = None) -> int:
+    store = None
+    execution_run_id = None
     try:
         arguments = _parser().parse_args(argv)
         command = arguments.command
@@ -192,17 +240,49 @@ def main(argv: list[str] | None = None) -> int:
             destination = engine.export(run_id, arguments.output)
             _emit({"run_id": run_id, "patch": str(destination)})
             return 0
-        result = engine.run(run_id, resume_cancelled=command == "resume")
-        _emit(result)
+        execution_run_id = run_id
+        with _termination_interrupt():
+            result = engine.run(run_id, resume_cancelled=command == "resume")
+        _emit(_run_summary(result) if getattr(arguments, "summary", False) else result)
         return _STATUS_CODES.get(result.get("status"), 1)
     except (ValidationError, ValueError, KeyError) as error:
         return _error(error, 2)
     except KeyboardInterrupt:
-        _emit({"error": {"type": "KeyboardInterrupt", "message": "Interrupted"}})
+        value = {"error": {"type": "KeyboardInterrupt", "message": "Interrupted"}}
+        if store is not None and execution_run_id is not None:
+            try:
+                run = store.get_run(execution_run_id)
+                if run["status"] != "accepted":
+                    run = store.request_cancel(execution_run_id)
+                    value["cancellation_requested"] = True
+                    value["recovery_required"] = run["status"] == "running"
+                value["run"] = _run_summary(run)
+            except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
+                value["cancellation_error"] = {"type": type(error).__name__, "message": str(error)}
+        _emit(value)
         return 130
-    except (OSError, RuntimeError) as error:
+    except BrokenPipeError:
+        raise
+    except (OSError, RuntimeError, sqlite3.Error) as error:
         from .storage import LockedRun
         return _error(error, 4 if isinstance(error, LockedRun) else 1)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except BrokenPipeError:
+        # No JSON response can reach a closed reader. Redirect before Python's
+        # final flush so it does not print a second, misleading traceback.
+        try:
+            descriptor = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(descriptor, sys.stdout.fileno())
+            finally:
+                os.close(descriptor)
+        except (OSError, AttributeError, ValueError):
+            pass
+        return 1
 
 
 if __name__ == "__main__":

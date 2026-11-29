@@ -151,17 +151,17 @@ class CLIBasicTests(InterfaceCase):
     def test_doctor_only_runs_version_and_help_probes(self):
         calls = []
 
-        def probe(argv, **kwargs):
+        def probe(argv):
             calls.append(argv)
             output = "--ignore-user-config --json --output-last-message --sandbox" if argv[-1] == "--help" else "tool-version 1"
-            return subprocess.CompletedProcess(argv, 0, stdout=output, stderr="")
+            return True, output
 
-        with patch.object(cli.shutil, "which", side_effect=lambda name: "/tools/" + name), patch.object(cli.subprocess, "run", side_effect=probe):
+        with patch.object(cli.shutil, "which", side_effect=lambda name: "/tools/" + name), patch.object(cli, "_probe", side_effect=probe):
             value = cli.doctor()
         self.assertTrue(value["ok"])
         self.assertEqual(calls, [["/tools/git", "--version"], ["/tools/codex", "--version"], ["/tools/codex", "exec", "--help"]])
         self.assertNotIn("environment", value)
-        with patch.object(cli.shutil, "which", return_value=None), patch.object(cli.subprocess, "run") as run:
+        with patch.object(cli.shutil, "which", return_value=None), patch.object(cli, "_probe") as run:
             self.assertFalse(cli.doctor()["ok"])
             run.assert_not_called()
 
