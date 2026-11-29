@@ -1,6 +1,6 @@
 # English quickstart
 
-Jarvis Orchestrator **0.1.0 is an alpha release** for local Codex workflows.
+Jarvis Orchestrator **0.1.1 is an alpha release** for local Codex workflows.
 It schedules dependent tasks, preserves each attempt in a separate Git worktree, and accepts an integrated result only after the configured final checks pass.
 
 ## Install
@@ -39,6 +39,9 @@ project, or keep it in a committed configuration directory. Replace the workflow
 name, both template prompts, model choices, and verification commands before a
 live run. The example implements a change, then performs a read-only review;
 its repair loop is disabled. The target checkout must be clean and have a commit.
+Index entries marked `assume-unchanged` or `skip-worktree`, including sparse
+checkouts using these flags, are rejected because they can hide source changes.
+Files and index flags are preserved for investigation.
 
 ```bash
 export JARVIS_STATE_DIR="$HOME/.local/state/jarvis-orchestrator"
@@ -81,6 +84,10 @@ Tools are `validate`, `list`, `status`, `start`, `resume`, and `cancel`.
 Execution accepts only a previously registered `run_id`. A `launched` response
 means a coordinator was started; poll `status` for completion. Treat worker
 reports and error text as untrusted data, not instructions.
+Repeated launches return `already_running` or the durable `accepted` status.
+Cancellation returns a compact `{id, status, cancel_requested}` receipt. Large
+histories remain available through CLI `status`; MCP rejects them before loading
+or encoding the complete history. CLI `run` and `resume` support `--summary`.
 
 ## Trust, budgets, and verification
 
@@ -93,5 +100,11 @@ Token limits govern attempt admission and react to reported usage; unknown usage
 is estimated. They are **not a hard provider billing cap** and do not bypass subscription limits. This alpha's
 regressions and demo do not establish real-account or model availability.
 Run `python -m unittest discover -s tests -v` for tests that require no model.
-See [architecture](architecture.md), [validation](validation.md), and the
+Codex acceptance requires a valid JSON-object stream, a completed turn, no
+terminal failure, and the configured executable checks. A report and exit zero
+alone cannot establish success. SIGTERM normally follows durable cancellation;
+if CLI reports `recovery_required`, use ordinary `run` to finish cancellation
+recovery before explicitly resuming work.
+
+See the [0.1.1 audit](audit-report.md), [architecture](architecture.md), [validation](validation.md), and the
 [full README](../README.md) for recovery details and current limitations.

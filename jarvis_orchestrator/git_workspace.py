@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -59,7 +60,9 @@ def _git(cwd: str | Path, args: list[str], *, check: bool = True,
 
 
 def _text(cwd: str | Path, args: list[str]) -> str:
-    return _git(cwd, args).stdout.decode("utf-8", "surrogateescape").strip()
+    # rev-parse also returns filesystem paths, whose spaces/tabs/newlines are
+    # significant. Remove only Git's one output terminator.
+    return _git(cwd, args).stdout.decode("utf-8", "surrogateescape").removesuffix("\n")
 
 
 def _path(value: str | Path | Mapping[str, Any]) -> Path:
@@ -87,14 +90,27 @@ def current_head(path: str | Path | Mapping[str, Any]) -> str:
     return _text(_path(path), ["rev-parse", "--verify", "HEAD^{commit}"])
 
 
+def _assert_observable_index(path: Path) -> None:
+    # status/add intentionally trust these flags and can miss changed bytes.
+    # Refuse rather than silently change the operator's index or claim a full
+    # snapshot of a sparse checkout whose files were never inspected.
+    for entry in _git(path, ["ls-files", "-v", "-z"]).stdout.split(b"\0"):
+        if entry and (entry[:1] == b"S" or entry[:1].islower()):
+            name = os.fsdecode(entry[2:])
+            raise GitError("Cannot verify or snapshot index entries marked assume-unchanged "
+                           f"or skip-worktree; files and index are preserved: {name!r}")
+
+
 def assert_clean(path: str | Path | Mapping[str, Any]) -> None:
-    """Reject staged, unstaged, untracked or dirty submodule changes."""
+    """Reject changed files, dirty submodules and index flags hiding changes."""
     root = _path(path)
+    _assert_observable_index(root)
     status = _git(root, ["status", "--porcelain=v1", "--untracked-files=all",
                          "--ignore-submodules=none", "-z"]).stdout
     if status:
         names = status.decode("utf-8", "replace").replace("\0", "; ")[:1000]
         raise GitError(f"Checkout is not clean; changes are preserved in {root}: {names}")
+    _check_submodules(root)
 
 
 def inspect_repository(path: str | Path | Mapping[str, Any], *, clean: bool = True) -> dict[str, str]:
@@ -287,24 +303,60 @@ def _check_submodules(path: Path) -> None:
         except IndexError as exc:
             raise GitError("Malformed Git submodule index entry.") from exc
         submodule = path / name
+        if submodule.is_symlink():
+            raise GitError(f"Submodule path was replaced by a symlink; files preserved: {submodule}")
         if (submodule / ".git").exists():
-            status = _git(submodule, ["status", "--porcelain=v1", "--untracked-files=all",
-                                      "--ignore-submodules=none", "-z"]).stdout
-            if status:
-                raise GitError(f"Dirty submodule cannot be captured in a superproject patch: {submodule}")
+            # Check nested indexes too: superproject status cannot see a dirty
+            # file hidden by assume-unchanged inside an initialized submodule.
+            actual_root = Path(_text(submodule, ["rev-parse", "--show-toplevel"])).resolve()
+            if actual_root != submodule.resolve():
+                raise GitError(f"Submodule checkout is redirected; files preserved: {submodule}")
+            try:
+                assert_clean(submodule)
+            except GitError as exc:
+                raise GitError(f"Dirty or unsupported submodule cannot be captured in a "
+                               f"superproject patch: {submodule}. {exc}") from exc
 
 
 def _different(repo: str | Path, base_sha: str, head_sha: str) -> bool:
     result = _git(repo, ["diff", "--quiet", "--no-ext-diff", "--no-textconv",
-                         base_sha, head_sha, "--"], check=False)
+                         "--ignore-submodules=none", base_sha, head_sha, "--"], check=False)
     if result.returncode not in (0, 1):
         raise GitError("Cannot compare snapshot trees.")
     return result.returncode == 1
 
 
+def _identical_patch(temporary: str, destination: Path) -> bool:
+    """Compare a regular existing artifact without following links or writing it."""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(destination, flags)
+        with os.fdopen(fd, "rb") as existing, open(temporary, "rb") as incoming:
+            before = os.fstat(existing.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size != os.fstat(incoming.fileno()).st_size:
+                return False
+            while True:
+                chunk = incoming.read(1024 * 1024)
+                if chunk != existing.read(1024 * 1024):
+                    return False
+                if not chunk:
+                    break
+            after = os.fstat(existing.fileno())
+            live = destination.stat(follow_symlinks=False)
+            fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+            return all(getattr(before, key) == getattr(after, key) == getattr(live, key)
+                       for key in fields)
+    except OSError:
+        return False
+
+
 def export_patch(repo_or_workspace: str | Path | Mapping[str, Any], base_sha: str,
-                 head_sha: str, destination: str | Path) -> str:
-    """Atomically export a complete binary Git patch between exact commits."""
+                 head_sha: str, destination: str | Path, *, allow_identical: bool = False) -> str:
+    """Atomically publish a binary patch without replacing an existing path.
+
+    Internal snapshot retries may reuse a byte-identical regular artifact;
+    conflicting contents and symlinks are always preserved and rejected.
+    """
     repo = _path(repo_or_workspace)
     base_sha, head_sha = _commit(repo, base_sha), _commit(repo, head_sha)
     destination = Path(destination).expanduser().absolute()
@@ -315,6 +367,7 @@ def export_patch(repo_or_workspace: str | Path | Mapping[str, Any], base_sha: st
     fd, temporary = tempfile.mkstemp(prefix=".patch-", dir=destination.parent)
     args = ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
             "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative",
+            "--ignore-submodules=none", "--submodule=short",
             base_sha, head_sha, "--"]
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -327,7 +380,16 @@ def export_patch(repo_or_workspace: str | Path | Mapping[str, Any], base_sha: st
                 raise GitError(f"Cannot export snapshot patch: {result.stderr.decode('utf-8', 'replace')[-4000:]}")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, destination)
+        try:
+            # Both paths are on the same filesystem. link publishes the fully
+            # fsynced bytes atomically and fails if any destination already
+            # exists, including one created after the caller's preflight check.
+            os.link(temporary, destination)
+        except FileExistsError as exc:
+            if not allow_identical or not _identical_patch(temporary, destination):
+                raise GitError(f"Patch destination already exists; preserved without overwrite: {destination}") from exc
+        except OSError as exc:
+            raise GitError(f"Cannot publish snapshot patch without overwriting: {exc}") from exc
         directory = os.open(destination.parent, os.O_RDONLY)
         try:
             os.fsync(directory)
@@ -357,9 +419,11 @@ def snapshot_changes(workspace: str | Path, base_sha: str,
         raise GitError("Snapshot artifacts must be outside the worker checkout.")
     if _git(path, ["ls-files", "--unmerged", "-z"]).stdout:
         raise GitError(f"Unresolved merge index is preserved without staging or committing: {path}")
+    _assert_observable_index(path)
     _check_submodules(path)
     _git(path, ["add", "--all", "--", "."])
-    staged = _git(path, ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"], check=False)
+    staged = _git(path, ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv",
+                         "--ignore-submodules=none"], check=False)
     if staged.returncode not in (0, 1):
         raise GitError("Cannot inspect staged worker snapshot.")
     if staged.returncode == 1:
@@ -367,7 +431,7 @@ def snapshot_changes(workspace: str | Path, base_sha: str,
     head = current_head(path)
     assert_clean(path)
     artifacts.mkdir(mode=0o700, parents=True, exist_ok=True)
-    patch = export_patch(path, base_sha, head, artifacts / f"changes-{head}.patch")
+    patch = export_patch(path, base_sha, head, artifacts / f"changes-{head}.patch", allow_identical=True)
     record.update({"status": "snapshotted", "snapshot_commit": head, "patch": patch})
     _write_record(path.parent, record)
     return {"commit": head, "patch": patch, "changed": _different(path, base_sha, head)}
@@ -400,11 +464,13 @@ def _integration_lock(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def integration_contains(integration_path: str | Path, worker_commit: str) -> bool:
+def integration_contains(integration_path: str | Path, worker_commit: str, *,
+                         base_sha: str | None = None) -> bool:
     """Recognize a completed integration after a crash before database update.
 
     Receipts are written before the branch advances. A receipt is evidence only
     when its exact result commit is present in this integration's ancestry.
+    A receipt identifies a base-to-worker delta, not only the worker commit.
     Worker-provided commit message trailers alone are never trusted.
     """
     record, info = _load_record(integration_path)
@@ -412,9 +478,17 @@ def integration_contains(integration_path: str | Path, worker_commit: str) -> bo
         raise GitError("Integration receipts belong only to an integration worktree.")
     path = Path(info["root"])
     worker_commit = _commit(path, worker_commit)
-    if _is_ancestor(path, worker_commit, info["head"]):
+    if base_sha is not None:
+        base_sha = _commit(path, base_sha)
+        _ensure_ancestor(path, base_sha, worker_commit)
+    # With a supplied base, raw worker ancestry is not an application receipt:
+    # that commit may have arrived through a different delta, followed by an
+    # independent revert. Only the literal empty delta needs no receipt.
+    if worker_commit == base_sha:
         return True
-    receipt = _read_integration_receipt(path, info, worker_commit)
+    if base_sha is None and _is_ancestor(path, worker_commit, info["head"]):
+        return True
+    receipt = _read_integration_receipt(path, info, worker_commit, base_sha)
     if receipt is None:
         return False
     result_commit = _commit(path, receipt.get("result_commit"))
@@ -422,9 +496,19 @@ def integration_contains(integration_path: str | Path, worker_commit: str) -> bo
 
 
 def _read_integration_receipt(path: Path, info: dict[str, str],
-                              worker_commit: str) -> dict[str, Any] | None:
-    receipt_path = path.parent / "receipts" / f"{worker_commit}.json"
-    if not receipt_path.exists():
+                              worker_commit: str, base_sha: str | None = None) -> dict[str, Any] | None:
+    directory = path.parent / "receipts"
+    legacy_path = directory / f"{worker_commit}.json"
+    if base_sha is not None:
+        receipt_path = directory / f"{worker_commit}-{base_sha}.json"
+        if not receipt_path.exists() and not receipt_path.is_symlink():
+            receipt_path = legacy_path
+    else:
+        matches = list(directory.glob(f"{worker_commit}-*.json"))
+        if len(matches) > 1:
+            raise GitError("Snapshot base is required: this worker commit has multiple integration deltas.")
+        receipt_path = matches[0] if matches else legacy_path
+    if not receipt_path.exists() and not receipt_path.is_symlink():
         return None
     try:
         if receipt_path.is_symlink() or receipt_path.stat().st_size > 16384:
@@ -436,11 +520,19 @@ def _read_integration_receipt(path: Path, info: dict[str, str],
             or receipt.get("path") != str(path) or receipt.get("identity") != info["identity"]
             or receipt.get("worker_commit") != worker_commit):
         raise GitError("Integration receipt identity mismatch.")
+    saved_base = _commit(path, receipt.get("base_sha"))
+    if receipt_path != legacy_path and receipt_path.name != f"{worker_commit}-{saved_base}.json":
+        raise GitError("Integration receipt base identity mismatch.")
+    if base_sha is not None and saved_base != base_sha:
+        # Legacy names were keyed only by worker SHA. They prove only their
+        # recorded delta; another base must undergo its own integration.
+        return None
     return receipt
 
 
 def integration_result(integration_path: str | Path, worker_commit: str,
-                       expected_previous: str | None = None) -> str | None:
+                       expected_previous: str | None = None, *,
+                       base_sha: str | None = None) -> str | None:
     """Return only the exact recorded integration result for strict recovery.
 
     Raw ancestry is insufficient: a later external commit must not become an
@@ -452,7 +544,10 @@ def integration_result(integration_path: str | Path, worker_commit: str,
         raise GitError("Integration receipts belong only to an integration worktree.")
     path = Path(info["root"])
     worker_commit = _commit(path, worker_commit)
-    receipt = _read_integration_receipt(path, info, worker_commit)
+    if base_sha is not None:
+        base_sha = _commit(path, base_sha)
+        _ensure_ancestor(path, base_sha, worker_commit)
+    receipt = _read_integration_receipt(path, info, worker_commit, base_sha)
     if receipt is None:
         return None
     previous = _commit(path, receipt.get("previous_head"))
@@ -467,7 +562,7 @@ def integration_result(integration_path: str | Path, worker_commit: str,
 def _prepare_receipt(path: Path, info: dict[str, str], worker_commit: str,
                      base_sha: str, result_commit: str,
                      candidate_path: Path | None = None) -> None:
-    _atomic_json(path.parent / "receipts" / f"{worker_commit}.json", {
+    _atomic_json(path.parent / "receipts" / f"{worker_commit}-{base_sha}.json", {
         "format": 1, "path": str(path), "identity": info["identity"],
         "worker_commit": worker_commit, "base_sha": base_sha,
         "previous_head": info["head"], "result_commit": result_commit,
@@ -495,7 +590,7 @@ def integrate_commit(integration_path: str | Path, commit: str, base_sha: str) -
         _ensure_ancestor(path, base_sha, commit)
         # A task may only integrate a delta based on this run's past state.
         _ensure_ancestor(path, base_sha, previous)
-        if integration_contains(path, commit):
+        if integration_contains(path, commit, base_sha=base_sha):
             return previous
         if not _different(path, base_sha, commit):
             _prepare_receipt(path, info, commit, base_sha, previous)
@@ -515,7 +610,8 @@ def integrate_commit(integration_path: str | Path, commit: str, base_sha: str) -
                 diagnostic = applied.stderr.decode("utf-8", "replace").strip()[-2000:]
                 raise GitError(f"Integration conflict; original integration unchanged at {previous}. "
                                f"Worker and candidate preserved: {candidate_path}. {diagnostic}")
-            staged = _git(candidate_path, ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"], check=False)
+            staged = _git(candidate_path, ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv",
+                                           "--ignore-submodules=none"], check=False)
             if staged.returncode not in (0, 1):
                 raise GitError(f"Cannot inspect preserved integration candidate {candidate_path}.")
             if staged.returncode == 1:
@@ -531,10 +627,11 @@ def integrate_commit(integration_path: str | Path, commit: str, base_sha: str) -
         # This durable write comes before the externally visible branch update;
         # recovery checks its commit ancestry rather than a success boolean.
         _prepare_receipt(path, info, commit, base_sha, target, candidate_path)
-        _git(path, ["merge", "--ff-only", "--no-edit", target])
+        _git(path, ["merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", target])
         result = current_head(path)
         if result != target:
             raise GitError("Integration did not reach its expected snapshot; inspect preserved worktrees.")
+        assert_clean(path)
         record.update({"status": "integrated", "head": result, "last_worker_commit": commit})
         _write_record(path.parent, record)
         if candidate_path is not None:

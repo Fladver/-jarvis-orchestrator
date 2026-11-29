@@ -185,7 +185,7 @@ run_process([sys.executable,'-c',"from pathlib import Path; Path('unexpected-tar
             while time.monotonic() < deadline:
                 try:
                     state = Path(f"/proc/{identity['pid']}/stat").read_text().rsplit(")", 1)[1].split()[0]
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     break
                 if state in {"Z", "X"}:
                     break

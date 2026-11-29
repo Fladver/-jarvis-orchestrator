@@ -302,7 +302,7 @@ class WorkspaceTests(unittest.TestCase):
         combined = integrate_commit(primary, b["commit"], self.base)
         self.assertEqual(integration_result(primary, b["commit"], expected_previous=first_head), combined)
         self.assertIsNone(integration_result(primary, b["commit"], expected_previous=self.base))
-        receipt = json.loads((primary.parent / "receipts" / (b["commit"] + ".json")).read_text())
+        receipt = json.loads((primary.parent / "receipts" / (b["commit"] + "-" + self.base + ".json")).read_text())
         self.assertEqual(receipt["previous_head"], first_head)
         (primary / "external.txt").write_text("outside the recorded integration")
         git(primary, "add", "--all")
