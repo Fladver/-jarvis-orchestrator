@@ -32,13 +32,65 @@ _IDENTITY = ["-c", "user.name=Jarvis Orchestrator", "-c", "user.email=jarvis@loc
 _WINDOWS = os.name == "nt"
 
 
-def _environment() -> dict[str, str]:
+def _environment(*, read_user_config: bool = False) -> dict[str, str]:
     # Inherited GIT_DIR/INDEX_FILE/CONFIG_COUNT must not redirect a worker's Git
     # operation into another repository. No network operation is performed here.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"})
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"})
+    if not read_user_config:
+        env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
     return env
+
+
+def _line_ending_options(cwd: str | Path) -> list[str]:
+    """Copy only effective scalar line-ending settings into isolated Git.
+
+    Windows repositories commonly rely on system/global core.autocrlf. Ignoring
+    it can make an untouched CRLF checkout appear dirty or change its checkout
+    representation. A config-only query cannot run hooks/filters/fsmonitor; the
+    actual Git operation still suppresses all ambient executable configuration.
+    Repository/worktree settings retain Git's normal precedence.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "-c", "core.fsmonitor=false", "config", "--null",
+             "--get-regexp", r"^core\.(autocrlf|eol)$"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_environment(read_user_config=True), timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitError(f"Cannot inspect Git line-ending settings in {cwd}: {exc}") from exc
+    if result.returncode == 1 and not result.stdout:
+        return []  # Neither setting is configured: preserve Git's defaults.
+    if result.returncode != 0 or len(result.stdout) > 65536:
+        raise GitError(f"Cannot inspect bounded Git line-ending settings in {cwd}.")
+    values: dict[str, str | None] = {}
+    try:
+        for entry in result.stdout.split(b"\0"):
+            if not entry:
+                continue
+            key, separator, value = entry.partition(b"\n")
+            name = key.decode("ascii").lower()
+            if name not in {"core.autocrlf", "core.eol"}:
+                raise ValueError("Unexpected setting")
+            values[name] = value.decode("ascii").lower() if separator else None
+    except (UnicodeError, ValueError) as exc:
+        raise GitError("Invalid Git line-ending configuration response.") from exc
+    options: list[str] = []
+    for name, value in values.items():
+        if name == "core.autocrlf":
+            if value is None or value in {"true", "yes", "on"}:
+                value = "true"
+            elif value in {"", "false", "no", "off"}:
+                value = "false"
+            elif re.fullmatch(r"[+-]?[0-9]{1,10}", value):
+                value = "true" if int(value) else "false"
+            elif value != "input":
+                raise GitError("Unsupported Git core.autocrlf setting.")
+        elif value not in {"lf", "crlf", "native"}:
+            raise GitError("Unsupported Git core.eol setting.")
+        options.extend(["-c", f"{name}={value}"])
+    return options
 
 
 def _argv(cwd: str | Path, args: list[str]) -> list[str]:
@@ -49,7 +101,7 @@ def _argv(cwd: str | Path, args: list[str]) -> list[str]:
     platform_options = ["-c", "core.longpaths=true"] if _WINDOWS else []
     return ["git", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}",
             "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
-            "-c", "tag.gpgSign=false", *platform_options, *_IDENTITY, *args]
+            "-c", "tag.gpgSign=false", *platform_options, *_line_ending_options(cwd), *_IDENTITY, *args]
 
 
 def _git(cwd: str | Path, args: list[str], *, check: bool = True,
@@ -366,8 +418,17 @@ def _identical_patch(temporary: str, destination: Path) -> bool:
             after = os.fstat(existing.fileno())
             live = destination.stat(follow_symlinks=False)
             fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
-            return all(getattr(before, key) == getattr(after, key) == getattr(live, key)
-                       for key in fields)
+            if any(getattr(before, key) != getattr(after, key) for key in fields):
+                return False
+            # CPython 3.12 on Windows exposes ChangeTime through fstat but
+            # preserves creation time as stat/lstat.st_ctime for compatibility.
+            # Compare ctime before/after on the same descriptor, not between
+            # those different APIs. File identity and mtime still bind the
+            # live non-symlink path; birthtime is compared when available.
+            live_fields = fields if not _WINDOWS else fields[:-1]
+            if _WINDOWS and hasattr(before, "st_birthtime_ns") and hasattr(live, "st_birthtime_ns"):
+                live_fields += ("st_birthtime_ns",)
+            return all(getattr(after, key) == getattr(live, key) for key in live_fields)
     except OSError:
         return False
 

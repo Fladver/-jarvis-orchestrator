@@ -17,17 +17,23 @@
 Скачайте репозиторий или выполните в PowerShell:
 
 ```powershell
-git clone https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
+git clone --branch v0.2.0 --depth 1 https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
 cd jarvis-orchestrator
 .\install.ps1
 ```
 
 Установщик загружает закреплённый релиз `v0.2.0`, создаёт launcher `jarvis.cmd` и добавляет принадлежащую ему папку в пользовательский PATH. Если текущий терминал ещё не видит `jarvis`, используйте полный путь, напечатанный установщиком, или откройте новый терминал. Обходить корпоративную политику PowerShell установщик не пытается.
 
+Из этой же папки закреплённой версии можно вызвать установщик напрямую через Python:
+
+```powershell
+py -3 .\jarvis_orchestrator\resources\installer.py --source . --revision v0.2.0
+```
+
 ### Linux / WSL
 
 ```bash
-git clone https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
+git clone --branch v0.2.0 --depth 1 https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
 cd jarvis-orchestrator
 sh install.sh
 ```

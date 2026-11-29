@@ -195,7 +195,7 @@ class CLIExecutionTests(InterfaceCase):
         destination = self.root / "review.patch"
         exported = self.command("export", run_id, "--output", destination)
         self.assertEqual(exported.returncode, 0, exported.stdout + exported.stderr)
-        self.assertEqual(Path(json.loads(exported.stdout)["patch"]), destination)
+        self.assertEqual(Path(json.loads(exported.stdout)["patch"]), destination.resolve())
         self.assertIn("result.txt", destination.read_text())
 
     def test_failed_final_check_is_nonzero_and_not_accepted(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -160,7 +161,14 @@ def doctor() -> dict:
 def _emit(value) -> None:
     # ASCII escaping keeps error messages JSON-safe even for an invalid input
     # containing escaped lone surrogates in unknown field names.
-    print(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")), flush=True)
+    try:
+        print(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")), flush=True)
+    except OSError as error:
+        # The Windows CRT can report a disconnected pipe as EINVAL (CPython
+        # bpo-35754). Normalize only this output operation, never file errors.
+        if os.name == "nt" and error.errno == errno.EINVAL:
+            raise BrokenPipeError(errno.EPIPE, "Output reader disconnected") from error
+        raise
 
 
 def _error(error: Exception, code: int) -> int:
@@ -227,6 +235,10 @@ def _main(argv: list[str] | None = None) -> int:
                 return serve(arguments.state_dir)
             except KeyboardInterrupt:
                 return 130
+            except BrokenPipeError:
+                # The outer entry point silences the buffered stdout before
+                # interpreter shutdown; never emit CLI JSON onto MCP stdout.
+                raise
             except OSError:
                 return 1
 

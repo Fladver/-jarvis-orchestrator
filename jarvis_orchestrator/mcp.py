@@ -7,6 +7,7 @@ that project's approved checks and budgets. Validation never executes commands.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -213,6 +214,12 @@ class MCPServer:
             raise _RPCError(-32602, "Unexpected or missing tool arguments; allowed: " + (", ".join(sorted(expected)) or "no fields"))
         if name == "validate" and not isinstance(arguments["definition"], dict):
             raise _RPCError(-32602, "definition must be an object")
+        if name == "plan":
+            # Omitted options select service defaults. Explicit null (or another
+            # wrong type) is not omission under the published input schema.
+            for field, expected_type in (("mode", str), ("tasks", list), ("check_ids", list)):
+                if field in arguments and not isinstance(arguments[field], expected_type):
+                    raise _RPCError(-32602, f"{field} must be a {expected_type.__name__}")
         if "run_id" in arguments:
             from .storage import Store
             try:
@@ -328,8 +335,14 @@ def _write_frame(output: BinaryIO, response) -> None:
         if text is None:
             text = json.dumps(_error(None, -32603, "Request ID is too large to include in a bounded response"))
     encoded = text.encode("ascii") + b"\n"
-    output.write(encoded)
-    output.flush()
+    try:
+        output.write(encoded)
+        output.flush()
+    except OSError as error:
+        # Windows pipe disconnection can surface as EINVAL, not EPIPE.
+        if os.name == "nt" and error.errno == errno.EINVAL:
+            raise BrokenPipeError(errno.EPIPE, "Output reader disconnected") from error
+        raise
 
 
 def serve(state_dir, input_stream: BinaryIO | None = None, output_stream: BinaryIO | None = None) -> int:
@@ -357,7 +370,6 @@ def serve(state_dir, input_stream: BinaryIO | None = None, output_stream: Binary
                     request_id = request.get("id") if isinstance(request, dict) else None
                     response = _error(request_id if type(request_id) in {str, int} else None, -32603, "Internal server error")
         if response is not None:
-            try:
-                _write_frame(output_stream, response)
-            except BrokenPipeError:
-                return 0
+            # Let the entry point handle a disconnected output pipe, including
+            # silencing any buffered bytes before interpreter shutdown.
+            _write_frame(output_stream, response)

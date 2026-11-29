@@ -51,6 +51,16 @@ class WindowsProcessTests(unittest.TestCase):
         self.assertEqual(events, [{"type": "turn.completed", "usage": {"total_tokens": 19}}])
         self.assertIn("turn.completed", (self.root / "logs/stdout.log").read_text(encoding="utf-8"))
 
+    def test_empty_job_does_not_finish_until_pinned_leader_is_signalled(self):
+        from jarvis_orchestrator import windows_process as runtime
+        with patch.object(runtime, "_active_processes", return_value=0), \
+                patch.object(runtime, "_exit_code", side_effect=[None, 7]) as status, \
+                patch.object(runtime.time, "sleep") as pause:
+            self.assertTrue(runtime._finish_job(123, 456))
+        self.assertEqual(status.call_count, 2)
+        status.assert_called_with(456)
+        pause.assert_called_once_with(0.01)
+
     def test_suspended_target_runs_only_after_durable_spawn_callback(self):
         receipt = self.root / "receipt.json"
         target = self.root / "target"

@@ -1,72 +1,77 @@
-# Выполненная проверка версии 0.1.1
+# Проверка Jarvis Orchestrator 0.2.0
 
-Дата: **29 ноября 2026 года**. Проверялся Jarvis Orchestrator после повторного аудита; исходная версия — commit `9891bb7b8139580da1725d6af7ad802a12378129`. Локальная среда: Linux, **Python 3.12.14**, **Git 2.56.1**. Находки и изменения сведены в [audit-report.md](audit-report.md).
+Дата обновления: **29 ноября 2026 года**. Этот документ отделяет текущие проверки версии 0.2.0 от исторического аудита 0.1.1. Реализованный контракт описан в [architecture.md](architecture.md), связь рисков с регрессиями — в [audit-mapping.md](audit-mapping.md). Успешный тест с fake executable не означает успешный вызов настоящей модели или установленного SDK.
 
-## Полный регрессионный набор
+## Текущий локальный checkpoint
+
+Среда: Linux, **Python 3.12.14**, **Git 2.56.1**. После исправлений, обнаруженных native CI, и сквозных проверок обычного project/MCP сценария выполнен полный набор:
 
 ```text
 python -m unittest discover -s tests -v
 
-Ran 209 tests in 35.295s
-OK
+Ran 411 tests in 84.874s
+OK (skipped=40)
 ```
 
-Фактический вывод последнего локального запуска — [test-results.txt](test-results.txt). Нет пропущенных или ожидаемо проваленных тестов. До аудита было 163 теста; добавлено **46**. Тесты используют временные Git-репозитории, реальные локальные процессы, SQLite и fake Codex без вызовов модели.
+Полный журнал: [test-results-0.2.0.txt](test-results-0.2.0.txt). Это результат локального release-кандидата, включая исправления Windows paths, CRLF, metadata и cleanup; он не приписывается ранее опубликованному commit. Пропуски относятся к реальным Windows/Darwin API и недоступному на этой машине PowerShell. Они не считаются успешной проверкой другой ОС. Linux-проверки прежнего ядра сохранены; переносимые Engine/Store/Git/MCP сценарии не отключены целиком на Windows/macOS.
 
-| Область | Проверенные сценарии |
+Тесты используют временные Git-репозитории и application homes, SQLite, реальные локальные процессы, HTTP/stdio transport и fake Codex/SDK executables. Они не обращаются к model account, не изменяют реальную авторизацию и не устанавливают зависимости пользовательского проекта.
+
+| Область | Проверенный контракт и основные регрессии |
 | --- | --- |
-| Схема и политики | Строгие поля и типы, DAG, роли, repair, обязательные checks, ограничения sandbox и env, запрет случайной рекурсии |
-| Git и артефакты | Сохранность ignored и dirty файлов, hidden index flags, submodule config, двусоставная identity дельты, legacy receipts, необычные пути, binary/rename/symlink/executable patch round trip, атомарный export без перезаписи |
-| Процессы | Gate до durable PID, crash before release, timeout/cancel при завершении, потомки, закрепление PID до cleanup, отказ при внешнем reaping, ограничения stdout/stderr и строгого JSONL |
-| Приёмка Codex | Terminal failure при exit zero, незавершённый turn, отсутствие completion, восстановившийся stream error, повреждённый terminal JSON и сохранение usage |
-| Состояние и бюджеты | Конкурирующие подключения, slots, fencing, unknown usage, ограниченные попытки, безопасный pre-dispatch refund, неоднозначный submit, guards PID receipt, неизменность неизвестной SQLite-схемы |
-| Recovery | Настоящий SIGKILL, cleanup записанной группы, новый checkout retry, точные Git/SQLite crash receipts, отмена prepared result и продолжение без нового worker |
-| CLI/MCP | SIGTERM, JSON errors, EPIPE, повторные launch из разных сеансов, accepted/live CLI runs, reaping при idle stdio, bounded реальная SQLite-история и компактная отмена |
-| Итоговая проверка | Exact argv/HEAD, source неизменён до/после check, bounded final repair, поздние cancellation/deadline/usage overrun |
+| Подключение проекта и план | Read-only discovery, неизменяемый plan с profile digest/base SHA, отсутствие worker при prepare, запрет произвольных argv/permission/model полей, обязательность всех profile final checks. [test_product_service.py](../tests/test_product_service.py), [test_project.py](../tests/test_project.py). |
+| Регистрация и применение | Повторная/конкурентная регистрация одного plan даёт один run; stale HEAD/profile требует нового плана; apply работает только с accepted result и чистым exact base; repeated apply распознаёт уже применённый exact result. [test_product_service.py](../tests/test_product_service.py). |
+| Review и независимая проверка | Отдельный read-only reviewer, строгая JSON-схема и verdict gate, отрицательный review блокирует acceptance даже при успешных project tests; checks обязаны подтвердить неизменённый итоговый tree. [test_product_service.py](../tests/test_product_service.py), [test_engine.py](../tests/test_engine.py). |
+| Адаптеры | Python unittest/pytest, JavaScript scripts/package managers, Cargo, .NET TRX, Unity NUnit XML и Gradle JUnit/build. Проверяются свежие bounded reports, положительное число реально выполненных тестов, ошибки, zero-tests и skipped-only outcomes; build/static check не выдаётся за tests. [test_project.py](../tests/test_project.py), [test_validation_adapters.py](../tests/test_validation_adapters.py). |
+| Контекст, режимы и сравнение | Bounded tracked context, secret/path exclusions и provenance; routing по role/mode без выдуманных моделей; поддерживаемый effort и budget ceiling; сравнение совместимых запусков без выдуманной цены/quality score. [test_context.py](../tests/test_context.py), [test_routing.py](../tests/test_routing.py), [test_benchmark.py](../tests/test_benchmark.py). |
+| Capability catalog | Fake app-server handshake/pagination, bounded output, timeout/cancel, проверка cache context и возраста, сохранение старых данных при ошибке, отсутствие автоматического live probe при status. Catalog не становится entitlement или подтверждённой ценой. [test_capabilities.py](../tests/test_capabilities.py). |
+| Локальная панель | Loopback binding, bearer token, Host/Origin checks, ограниченный API сохранённых run и отмена через настоящие HTTP-запросы. [test_dashboard.py](../tests/test_dashboard.py). |
+| Установка и удаление | Owned files/config, idempotence, отказ для edited/unowned paths, rollback при неудачном update, сохранение истории/auth/чужой конфигурации; fake homes и executables. [test_integration.py](../tests/test_integration.py), [test_installers.py](../tests/test_installers.py). |
+| Git и артефакты | Dirty/ignored/unmerged данные, index flags, submodule state, patch identity, exact receipts, concurrent integration и export без перезаписи. Новые Windows layout-регрессии сохраняют полные длинные identifiers, читают legacy receipts и не меняют пользовательский Git config. [test_git_workspace.py](../tests/test_git_workspace.py), [test_git_audit.py](../tests/test_git_audit.py). |
+| Процессы и locks | Gate до durable PID, timeout/cancel, bounded stdout/stderr/JSON, identity-safe cleanup, same-process и cross-process взаимное исключение, owner death. Linux использует настоящие process groups; Windows/Darwin native cases запускаются только на их ОС. [test_process.py](../tests/test_process.py), [test_locks.py](../tests/test_locks.py), [test_runtime_audit.py](../tests/test_runtime_audit.py). |
+| Состояние и recovery | Slots, fencing, bounded attempts, token reservations/unknown usage, guards неснятых receipts, unknown-schema rejection, crash recovery и сохранение подготовленного результата. [test_storage.py](../tests/test_storage.py), [test_engine_recovery.py](../tests/test_engine_recovery.py). |
+| CLI/MCP | Строгие inputs, компактные replies, bounded history, повторный launch и owned coordinator, worker/operator boundary, сохранённый low-level API и новые project tools. [test_cli_mcp.py](../tests/test_cli_mcp.py), [test_interfaces_audit.py](../tests/test_interfaces_audit.py). |
 
-Один предшествующий общий запуск обнаружил гонку в старом тесте при чтении `/proc/PID/stat` уже исчезнувшего процесса. Fixture дополнена обработкой `ProcessLookupError`, соответствующей runtime; проверка отсутствия исполнения target сохранена. Последний полный набор выше выполнен после этой поправки.
+## Установленный пакет и GitHub CI
 
-## Сборка и установленный пакет
+[Workflow Tests](../.github/workflows/test.yml) содержит Linux Python **3.11, 3.12, 3.13**, а также **native Windows и macOS с Python 3.12**. Linux/Windows устанавливают пакет без runtime dependencies; macOS явно устанавливает extra `[macos]` с `psutil`. Native regression step исполняется также после сбоя smoke, чтобы первая ошибка не скрывала остальные platform failures.
 
-Собран wheel `jarvis_orchestrator-0.1.1-py3-none-any.whl` без runtime dependencies. Он установлен в новое виртуальное окружение. Проверка запущена **из `/tmp`**, с `python -I` и импортом из `site-packages`, чтобы исходный checkout не мог скрыть ошибку упаковки:
+[installed_smoke.py](../tests/installed_smoke.py) запускается с `python -I` и проверяет, что импорт идёт из установленного пакета. Он проверяет наличие skill/UI/validation resources, выполняет command worker, snapshot, final check и patch export. Затем fake Codex проходит проектный путь: enrollment → plan → registration → implement/review → final tests → explicit apply. Source остаётся неизменённым до отдельного apply.
 
-```text
-python -I /absolute/path/to/tests/installed_smoke.py
-{"version":"0.1.1", "status":"accepted", "source_preserved":true, ...}
-```
+Локально заново собран wheel 0.2.0 и установлен в отдельное venv. Installed smoke вернул `accepted` для low-level и project сценариев, `source_preserved_until_apply: true`, `resources: present`. Offline DAG/retry demo также завершился `accepted`. [test_product_interfaces.py](../tests/test_product_interfaces.py) дополнительно проходит настоящий background MCP путь до apply, повторный execute из другого сеанса, malformed/null arguments, русский контекст и закрытие stdout без traceback.
 
-Этот smoke выполняет реальный command worker через упакованный `_exec_gate.py`, создаёт Git snapshot, запускает final check и экспортирует patch. Он также добавлен в GitHub CI для каждой версии Python.
+| Проверка версии 0.2.0 | Наблюдаемый результат |
+| --- | --- |
+| Первый опубликованный [CI 46294652628](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46294652628), commit `e28039b6` | Linux Python 3.11/3.12/3.13 прошли установку, installed smoke, unittest и offline demo. Этот результат относится к указанному commit, не к последующим исправлениям. |
+| Второй [CI 46295765135](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46295765135), commit `c7dc7fb7` | Installed smoke прошёл на Linux, Windows и macOS. Linux matrix прошла полностью. Native Windows прошёл 26 специализированных process-тестов; общий набор обнаружил дополнительные ошибки CRLF/metadata/cleanup и fixtures. macOS обнаружил проверки неканонических путей и неподдерживаемого имени файла. Эти результаты относятся к указанному commit. |
+| Финальная матрица release-кандидата | **Ожидается** повторный CI на окончательном commit. До него native compatibility не заявляется подтверждённой. |
 
-Установленная команда `doctor` успешно проверила Python, Linux, Git и **Codex CLI 0.172.0-alpha.2**, включая наличие обязательных exec-флагов. `doctor` читает версии/справку и не проверяет авторизацию или доступ к модели.
+Окончательный release gate требует успешных Linux и native jobs. Release workflow не должен выпускать новую версию по одному только локальному результату. Актуальные отдельные запуски доступны в [GitHub Actions](https://github.com/Fladver/-jarvis-orchestrator/actions).
 
-## Offline DAG demo
+### Что должны доказать native проверки
 
-`python examples/demo.py` завершился со следующими результатами:
+Windows [test_windows_process.py](../tests/test_windows_process.py) проверяет настоящий `CreateProcessW` с suspended target и Job assignment, durable callback до resume, cancel/deadline до исполнения, смерть координатора до/после release, cleanup потомков, отказ по неверному creation token/Job, saturation pipes, ограничение вывода, literal argv и изоляцию handles параллельных запусков. Отдельно исполняются portable FileLock/Store/Engine/Git сценарии и установленный smoke. Эти проверки не заявляют формального доказательства любого момента прерывания внутри kernel API.
 
-```json
-{
-  "status": "accepted",
-  "retry_observed": true,
-  "source_preserved": true
-}
-```
+Экспериментальный macOS [test_macos_process.py](../tests/test_macos_process.py) объединяет mocked `psutil` ошибки/identity reuse с native gate, pipes, exit status, cancellation и descendants. Zombie и `AccessDenied` должны отличаться от доказанного отсутствия процесса. Dependency проверяется до запуска target. Настоящий `wait()` выполняется после cleanup группы, а не вместо проверки ownership.
 
-Выполнено **пять попыток**: два независимых producer, consumer с намеренно неудачным первым результатом и успешным retry, затем read-only review. Task/final checks прошли на итоговом результате, исходный checkout сохранился, patch экспортирован, артефакты неудачной попытки остались доступны. Наблюдаемый, оценённый и зарезервированный token usage равны нулю: это локальный command backend.
+## Практические границы 0.2.0
 
-## GitHub CI
+- **Live AI не проверялся:** не выполнялись model call, OAuth/login, entitlement, server-side quota или billing check. Список моделей и rate-limit metadata не доказывают доступ к конкретной модели, а local token limit не является денежным потолком провайдера.
+- **Реальные Unity/SDK-проекты не проверялись:** fake executables и report fixtures подтверждают контракт adapter, но не наличие лицензии, SDK/toolchain, package restore, successful Unity import, Android device/emulator или качество тестов пользователя. Generic JavaScript `test` script остаётся доверенной проектной командой; exit zero сам по себе не раскрывает её семантику.
+- **Процессное управление не является security sandbox:** Linux/macOS process group не удерживает намеренный `setsid()` escape; Windows Job не изолирует файлы/сеть от кода с правами пользователя. Git worktree тоже не заменяет sandbox Codex.
+- **Среда ограничена:** не подтверждены production-нагрузка, сетевые файловые системы, все старые Windows/macOS версии, необычные ACL, любой антивирус/EDR или произвольная длина paths в стороннем SDK. Windows применяется per-command `core.longpaths`, однако это не отменяет все внутренние лимиты Git.
+- **Результат связан с проверками:** acceptance доказывает успешность настроенных команд на конкретном итоговом commit. Это не доказательство отсутствия всех ошибок. Review дополняет tests и не заменяет их; сравнение двух запусков не устанавливает статистическое превосходство над обычным Codex.
+- **Recovery имеет границы:** Git и SQLite не составляют единую файловую транзакцию; восстановление сверяет receipts и точные commits. Произвольные внешние эффекты команды требуют собственной идемпотентности. Apply не синхронизирует сторонний редактор, меняющий проект без Jarvis lock.
+- **UI и конфигурация:** панель предназначена для локального пользователя с token; удалённый hosting и многопользовательская авторизация не реализованы. Автоматические MCP tests проверяют настоящий transport и fake workers; отдельный новый официальный SDK-клиент/GUI smoke для 0.2.0 не заявляется.
 
-[Workflow Tests](../.github/workflows/test.yml) запускает установку пакета, проверку console script, установленный smoke, полный unittest-набор и offline demo на **Python 3.11, 3.12 и 3.13**. Результаты опубликованных коммитов доступны в [GitHub Actions](https://github.com/Fladver/-jarvis-orchestrator/actions).
+## Историческое доказательство: 0.1.1
 
-Для исправлений **0.1.1**, commit `38c7b6e00e0d2a30d294bdce1ed55c6a5dc0ccbc`, обе удалённые проверки завершились успешно: [pull-request CI 46283381434](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46283381434) и [push CI 46283331695](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46283331695). Во всех трёх версиях Python прошли установка, установленный smoke, регрессионный набор и offline demo. После этого [PR №1](https://github.com/Fladver/-jarvis-orchestrator/pull/1) объединён в `main` коммитом `21798fa6a2828f36cd6049ef1ab09267be8621aa`. Дерево объединённого результата совпало с проверенным деревом `01979f8996f90322732b2872131d3c80069b889a`.
+[audit-report.md](audit-report.md) сохранён как отчёт повторного аудита **0.1.1**. Он не переписан в отчёт о новых product/native возможностях 0.2.0. Старый [test-results.txt](test-results.txt) также относится к 0.1.1: **209 tests, 35.295s, OK, без skips**; до того аудита было 163 теста, добавлено 46.
 
-Историческая версия 0.1.0 также прошла эту матрицу: [run 46279580183](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46279580183), commit `9891bb7b8139580da1725d6af7ad802a12378129`. Этот старый результат не подменяет проверку исправлений 0.1.1.
+Для 0.1.1 собран и установлен wheel без runtime dependencies, smoke выполнен из `/tmp` с isolated imports. Тогда `doctor` проверил Python, Linux, Git и версии/exec flags **Codex CLI 0.172.0-alpha.2**, не обращаясь к модели. Offline demo сохранил source и patch, выполнил пять command attempts с намеренным retry и read-only review; checks прошли. Эти отдельные наблюдения не объявляются заново выполненными live проверками 0.2.0.
 
-## Практические границы
+Commit `38c7b6e00e0d2a30d294bdce1ed55c6a5dc0ccbc` прошёл [pull-request CI 46283381434](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46283381434) и [push CI 46283331695](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46283331695): Linux Python 3.11/3.12/3.13, установка, smoke, unittest и demo. [PR №1](https://github.com/Fladver/-jarvis-orchestrator/pull/1) объединён в `main` commit `21798fa6a2828f36cd6049ef1ab09267be8621aa`; проверенное дерево — `01979f8996f90322732b2872131d3c80069b889a`.
 
-- Реальный model call, OAuth, доступность аккаунта/моделей и server-side квоты не проверялись. Успех fake CLI не выдаётся за проверку провайдера.
-- Текущие автоматические MCP-проверки используют настоящий transport/процессы и локальные fixtures. Подключение официального SDK-клиента было дополнительно проверено для исходной версии 0.1.0; для 0.1.1 отдельный новый запуск SDK не заявляется.
-- Не проверялись production-нагрузка, сетевые файловые системы, macOS/Windows без WSL, cgroup-изоляция и намеренный выход потомка из собственной process group.
-- Git и SQLite не являются единой файловой транзакцией; recovery проверяет сохранённые receipts. Произвольные внешние эффекты команд требуют собственной идемпотентности.
-- Успех выбранного checker не доказывает все свойства проекта; результаты привязаны к конкретным командам и commit.
+Исходная 0.1.0 прошла [CI 46279580183](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46279580183), commit `9891bb7b8139580da1725d6af7ad802a12378129`. Подключение официального SDK-клиента дополнительно проверялось только для той версии. Исторические результаты не подменяют проверку текущего commit или новых платформ.
 
-Следующие изменения требуют проверки соответствующих рисков по [AGENTS.md](../AGENTS.md). Полные контракты и ограничения находятся в [architecture.md](architecture.md).
+Следующие изменения требуют проверки соответствующих рисков по [AGENTS.md](../AGENTS.md) и [CONTRIBUTING.md](../CONTRIBUTING.md).

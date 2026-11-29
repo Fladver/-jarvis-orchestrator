@@ -27,7 +27,7 @@ def fixture_wheel(directory: Path, version="1.0.0") -> Path:
     members = {
         "jarvis_orchestrator/__init__.py": f"__version__ = {version!r}\n",
         "jarvis_orchestrator/integration.py": "def skill_assets():\n    return {'SKILL.md': b'fixture'}\n",
-        "jarvis_orchestrator/__main__.py": "import json, sys\nprint(json.dumps({'arguments': sys.argv[1:], 'python': sys.executable}))\n",
+        "jarvis_orchestrator/__main__.py": "import json, os, sys\nprint(json.dumps({'arguments': sys.argv[1:], 'python': sys.executable, 'state_environment': os.environ.get('JARVIS_STATE_DIR')}))\n",
         f"{prefix}/METADATA": f"Metadata-Version: 2.1\nName: jarvis-orchestrator\nVersion: {version}\n",
         f"{prefix}/WHEEL": "Wheel-Version: 1.0\nGenerator: Jarvis offline fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     }
@@ -55,7 +55,7 @@ class InstallerTests(unittest.TestCase):
         self.wheel = fixture_wheel(self.root)
         environment = {"HOME": str(self.home), "USERPROFILE": str(self.home),
                        "CODEX_HOME": str(self.home / ".codex"), "LOCALAPPDATA": str(self.home / "AppData" / "Local"),
-                       "PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+                       "JARVIS_STATE_DIR": "", "PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
         self.environment = patch.dict(os.environ, environment)
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -76,12 +76,14 @@ class InstallerTests(unittest.TestCase):
                               env=os.environ.copy(), timeout=15, check=True)
 
     def test_offline_install_update_launchers_and_preserved_history(self):
-        first = self.install()
+        state = self.home / "saved history & 'literal' %JARVIS_TEST% !bang! $(not-a-command)"
+        first = self.install(state_dir=state)
         self.assertFalse(first["connected"])
         self.assertTrue(Path(first["python"]).is_file())
         result = self.invoke(first["launcher"], "ask", "A task with spaces & symbols")
         self.assertEqual(json.loads(result.stdout)["arguments"], ["ask", "A task with spaces & symbols"])
         self.assertEqual(json.loads(result.stdout)["python"], first["python"])
+        self.assertEqual(json.loads(result.stdout)["state_environment"], str(state))
         history = self.destination / "saved-run.txt"
         history.write_text("Keep my run.")
         self.wheel = fixture_wheel(self.root, "1.0.1")
@@ -90,11 +92,23 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(Path(first["python"]).is_file(), "An existing Codex session may still need this runtime")
         result = self.invoke(second["launcher"], "--version")
         self.assertEqual(json.loads(result.stdout)["python"], second["python"])
+        self.assertEqual(json.loads(result.stdout)["state_environment"], str(state))
+        override = self.home / "override state & literal"
+        with patch.dict(os.environ, {"JARVIS_STATE_DIR": str(override)}):
+            result = self.invoke(second["launcher"], "--version")
+        self.assertEqual(json.loads(result.stdout)["state_environment"], str(override))
+        explicit = self.home / "explicit state with spaces"
+        result = self.invoke(second["launcher"], "--state-dir", str(explicit), "list")
+        observed = json.loads(result.stdout)
+        self.assertEqual(observed["arguments"], ["--state-dir", str(explicit), "list"])
+        from jarvis_orchestrator.cli import _parser
+        with patch.dict(os.environ, {"JARVIS_STATE_DIR": observed["state_environment"]}):
+            self.assertEqual(_parser().parse_args(observed["arguments"]).state_dir, explicit)
         receipt = json.loads((self.destination / "installation.json").read_text())
         self.assertEqual(receipt["previous_python"], first["python"])
+        self.assertEqual(receipt["state_dir"], str(state))
         self.assertEqual(history.read_text(), "Keep my run.")
         self.assertFalse((self.home / ".codex").exists())
-        state = self.home / "saved history"
         state.mkdir()
         (state / "run.txt").write_text("Run history survives uninstall.")
         disconnected = {"connected": False, "removed": ["owned MCP entry"], "preserved": []}
@@ -252,6 +266,38 @@ class InstallerTests(unittest.TestCase):
         arguments = json.loads(marker.read_text())
         self.assertEqual(arguments[arguments.index("--install-dir") + 1], str(self.destination))
         self.assertIn("--no-connect", arguments)
+
+
+class InstallerOutputTests(unittest.TestCase):
+    def test_windows_fallback_is_a_quoted_powershell_command(self):
+        launcher = "C:\\Users\\Case O'Brien\\Jarvis & tools\\jarvis.cmd"
+        expected = "& 'C:\\Users\\Case O''Brien\\Jarvis & tools\\jarvis.cmd'"
+        for connected in (False, True):
+            with self.subTest(connected=connected), \
+                 patch.object(installer, "install", return_value={"launcher": launcher, "connected": connected}), \
+                 patch.object(installer.os, "name", "nt"), patch("builtins.print") as output:
+                self.assertEqual(installer.main(["--source", "fixture", "--revision", "v0.2.0"]), 0)
+            lines = [call.args[0] for call in output.call_args_list]
+            self.assertIn("Command: " + expected, lines)
+            self.assertTrue(any(expected + " setup" in line for line in lines))
+
+    @unittest.skipUnless(os.name == "nt", "Requires the native PowerShell and batch command parser")
+    def test_printed_windows_fallback_runs_the_literal_launcher_path(self):
+        executable = shutil.which("pwsh") or shutil.which("powershell")
+        self.assertIsNotNone(executable)
+        with tempfile.TemporaryDirectory(prefix="jarvis-output-test-") as directory:
+            launcher = Path(directory).resolve() / "Jarvis O'Brien & tools" / "jarvis.cmd"
+            launcher.parent.mkdir()
+            launcher.write_bytes(b"@echo off\r\necho invoked:%1\r\n")
+            with patch.object(installer, "install", return_value={"launcher": str(launcher), "connected": False}), \
+                 patch("builtins.print") as output:
+                self.assertEqual(installer.main(["--source", "fixture", "--revision", "v0.2.0"]), 0)
+            command = next(call.args[0].removeprefix("Command: ") for call in output.call_args_list
+                           if call.args[0].startswith("Command: "))
+            result = subprocess.run([executable, "-NoProfile", "-Command", command + " setup"],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "invoked:setup")
 
 
 if __name__ == "__main__":

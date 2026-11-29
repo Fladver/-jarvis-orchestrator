@@ -89,17 +89,29 @@ def _run(arguments: list[str], *, cwd: Path | None = None) -> None:
                    check=True, timeout=600)
 
 
-def _launchers(python: Path, bin_dir: Path) -> dict[Path, bytes]:
+def _launchers(python: Path, bin_dir: Path, state_dir: Path | None = None) -> dict[Path, bytes]:
+    # Keep installation state as a per-process default. An existing environment
+    # value and the CLI's explicit --state-dir retain their normal precedence.
     if os.name == "nt":
         # Batch expansion has two independent special characters; quote the
         # executable and double percent signs in literal installation paths.
         escaped = str(python).replace("%", "%%")
         if any(character in escaped for character in '\r\n"'):
             raise IntegrationError("The installation path contains characters unsupported by a Windows launcher.")
+        state_default = ""
+        if state_dir is not None:
+            escaped_state = str(state_dir).replace("%", "%%")
+            if any(character in escaped_state for character in '\r\n"'):
+                raise IntegrationError("The state path contains characters unsupported by a Windows launcher.")
+            state_default = f'if not defined JARVIS_STATE_DIR set "JARVIS_STATE_DIR={escaped_state}"\r\n'
         return {bin_dir / "jarvis.cmd":
-                (f'@echo off\r\nsetlocal DisableDelayedExpansion\r\n"{escaped}" -m jarvis_orchestrator %*\r\n').encode("utf-8")}
+                (f'@echo off\r\nsetlocal DisableDelayedExpansion\r\n{state_default}"{escaped}" -m jarvis_orchestrator %*\r\n').encode("utf-8")}
+    state_default = ""
+    if state_dir is not None:
+        state_default = ('if [ -z "${JARVIS_STATE_DIR:-}" ]; then\n'
+                         '    export JARVIS_STATE_DIR=' + shlex.quote(str(state_dir)) + '\nfi\n')
     return {bin_dir / "jarvis":
-            ("#!/bin/sh\nexec " + shlex.quote(str(python)) + ' -m jarvis_orchestrator "$@"\n').encode("utf-8")}
+            ("#!/bin/sh\n" + state_default + "exec " + shlex.quote(str(python)) + ' -m jarvis_orchestrator "$@"\n').encode("utf-8")}
 
 
 def _add_windows_path(bin_dir: Path) -> bool:
@@ -165,10 +177,14 @@ def install(source, *, revision: str, install_dir=None, bin_dir=None, state_dir=
     validate_revision(revision)
     with _installation_lock(receipt_path):
         previous = _read_receipt(receipt_path, destination)
+        from jarvis_orchestrator.cli import default_state_dir
+        selected_state = state_dir if state_dir is not None else (
+            os.environ.get("JARVIS_STATE_DIR") or (previous or {}).get("state_dir") or default_state_dir())
+        selected_state = Path(selected_state).expanduser().resolve()
         version_id = hashlib.sha256(revision.encode()).hexdigest()[:12] + "-" + uuid.uuid4().hex[:8]
         runtime = destination / "versions" / version_id
         python = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        launchers = _launchers(python, binaries)
+        launchers = _launchers(python, binaries, selected_state)
         old_paths = [Path(name) for name in (previous or {}).get("launchers", {})]
         _check_owned_launchers(previous, list(set(launchers) | set(old_paths)))
         previous_contents = {path: path.read_bytes() if path.exists() else None for path in set(launchers) | set(old_paths)}
@@ -184,10 +200,7 @@ def install(source, *, revision: str, install_dir=None, bin_dir=None, state_dir=
             _run([str(python), "-I", "-c", "import jarvis_orchestrator; from jarvis_orchestrator.integration import skill_assets; skill_assets()"],
                  cwd=destination)
             if not no_connect:
-                setup = [str(python), "-m", "jarvis_orchestrator"]
-                selected_state = state_dir or (previous or {}).get("state_dir")
-                if selected_state is not None:
-                    setup += ["--state-dir", str(Path(selected_state).expanduser().resolve())]
+                setup = [str(python), "-m", "jarvis_orchestrator", "--state-dir", str(selected_state)]
                 connection_attempted = True
                 _run([*setup, "setup"], cwd=destination)
                 connected = True
@@ -205,7 +218,7 @@ def install(source, *, revision: str, install_dir=None, bin_dir=None, state_dir=
             receipt = {"version": 1, "install_dir": str(destination), "revision": revision,
                        "python": str(python), "launchers": {str(path): _hash(value) for path, value in launchers.items()},
                        "previous_python": (previous or {}).get("python"),
-                       "state_dir": str(Path(state_dir).expanduser().resolve()) if state_dir is not None else (previous or {}).get("state_dir"),
+                       "state_dir": str(selected_state),
                        "owned_path_entries": owned_path_entries, "bin_dir": str(binaries)}
             _json_write(receipt_path, receipt)
             published = True
@@ -325,11 +338,13 @@ def main(argv=None) -> int:
         print(f"Jarvis installation stopped: {error}", file=sys.stderr)
         return 1
     print("\nJarvis is installed.")
+    command = ("& '" + result['launcher'].replace("'", "''") + "'"
+               if os.name == "nt" else shlex.quote(result['launcher']))
     if result["connected"]:
-        print(f"Jarvis is connected to Codex. In your Git project, run {result['launcher']} setup once, then open Codex there.")
+        print(f"Jarvis is connected to Codex. In your Git project, run {command} setup once, then open Codex there.")
     else:
-        print(f"Connect Codex when ready: {result['launcher']} setup")
-    print(f"Command: {result['launcher']}")
+        print(f"Connect Codex when ready: {command} setup")
+    print(f"Command: {command}")
     if os.name == "nt":
         print("Open a new terminal to use the jarvis command.")
     elif str(Path(result["launcher"]).parent) not in os.environ.get("PATH", "").split(os.pathsep):

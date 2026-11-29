@@ -202,7 +202,7 @@ class AdapterTests(unittest.TestCase):
         result = self.run_adapter('unity', '--editor', str(self.tool), '--platform', 'PlayMode', FIXTURE_REPORT=NUNIT_PASS)
         self.assert_success(result)
         args = json.loads(self.record.read_text())['argv']
-        self.assertEqual(args[args.index('-projectPath') + 1], str(self.repo))
+        self.assertEqual(args[args.index('-projectPath') + 1], str(self.repo.resolve()))
         report = Path(args[args.index('-testResults') + 1])
         self.assertIn(self.artifacts, report.parents)
         self.assertNotIn(self.repo, report.parents)
@@ -266,7 +266,7 @@ class AdapterTests(unittest.TestCase):
         record = json.loads(self.record.read_text())
         self.assertEqual(record['argv'], ['run', 'test'])
         self.assertEqual(record['CI'], 'true')
-        self.assertEqual(record['PYTHONPATH'].split(os.pathsep)[0], str(self.repo))
+        self.assertEqual(record['PYTHONPATH'].split(os.pathsep)[0], str(self.repo.resolve()))
         self.assertNotEqual(self.run_adapter('script', '--tool', str(self.tool), '--name', 'test',
                                             FIXTURE_TOOL='script', FIXTURE_EXIT='1').returncode, 0)
 

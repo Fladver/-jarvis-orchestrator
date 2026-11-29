@@ -274,14 +274,23 @@ class InterfaceAuditTests(InterfaceCase):
         self.assertEqual(tool_value(launch)["status"], "launched")
         child = server._children[-1]
         self.addCleanup(self.cleanup_coordinator, child)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + raw["limits"]["run_timeout_seconds"] + 5
         # Deliberately do not poll/wait the Popen or send another MCP request:
         # reaping must still occur while the session is idle on stdin.
         while child.returncode is None and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertEqual(child.returncode, 0)
-        with self.assertRaises(ChildProcessError):
-            os.waitpid(child.pid, os.WNOHANG)
+        diagnostic = {"run": store.status(run_id), "launcher_log":
+                      (store.run_dir(run_id) / "launcher.log").read_text(encoding="utf-8")}
+        self.assertEqual(child.returncode, 0, diagnostic)
+        if os.name == "nt":
+            # Windows Popen tracks a process handle, not a waitpid child. The
+            # background reaper must set returncode without this test polling
+            # it; the pinned native handle must independently be signalled.
+            import _winapi
+            self.assertEqual(_winapi.WaitForSingleObject(child._handle, 0), _winapi.WAIT_OBJECT_0)
+        else:
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
         self.assertEqual(store.status(run_id)["status"], "accepted")
         launch_log = (store.run_dir(run_id) / "launcher.log").read_text()
         self.assertLess(len(launch_log), 8192)

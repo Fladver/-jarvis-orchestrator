@@ -33,7 +33,8 @@ def main():
         (repo / 'tests' / 'test_answer.py').write_text(
             'import unittest\nfrom pathlib import Path\nclass Answer(unittest.TestCase):\n'
             '    def test_answer(self):\n        self.assertEqual(Path("answer.txt").read_text(), "42")\n', encoding='utf-8')
-        for arguments in [('init', '--quiet'), ('add', '.'), ('commit', '--quiet', '-m', 'base')]:
+        for arguments in [('init', '--quiet'), ('config', 'core.autocrlf', 'false'),
+                          ('add', '.'), ('commit', '--quiet', '-m', 'base')]:
             subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Installed Smoke',
                             '-c', 'user.email=smoke@example.invalid', '-c', 'commit.gpgsign=false',
                             '-c', 'core.hooksPath=' + os.devnull, *arguments], check=True, capture_output=True)

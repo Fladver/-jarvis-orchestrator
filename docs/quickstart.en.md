@@ -11,13 +11,20 @@ Requirements: **Python 3.11+, Git and an existing Codex CLI installation** with
 separate account. The installer does not install system tools or project dependencies.
 
 ```bash
-git clone https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
+git clone --branch v0.2.0 --depth 1 https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
 cd jarvis-orchestrator
 ```
 
 On Linux/WSL: `sh install.sh`. On Windows PowerShell: `.\install.ps1`.
 Native Windows does not need WSL. On macOS the shell installer adds psutil;
 **macOS support is experimental**.
+
+From that tagged checkout, Windows can also invoke the same installer directly
+through Python, without changing PowerShell execution policy:
+
+```powershell
+py -3 .\jarvis_orchestrator\resources\installer.py --source . --revision v0.2.0
+```
 
 Installers fetch the pinned `v0.2.0` release, create a private versioned Python
 environment, register the skill and stdio MCP server, and print the launcher

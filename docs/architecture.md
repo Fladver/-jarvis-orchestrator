@@ -1,22 +1,36 @@
-# Архитектура Jarvis Orchestrator 0.1
+# Архитектура Jarvis Orchestrator 0.2.0
 
 ## Границы системы
 
-Jarvis — локальный управляющий процесс вокруг установленного Codex CLI. Он отвечает за регистрацию неизменяемого workflow, порядок задач, worktree, учёт попыток, запуск и остановку процессов, запись evidence и приёмку интегрированного результата. Он не заменяет Codex, его модель, авторизацию и реализацию sandbox.
+Jarvis — локальный управляющий процесс вокруг установленного Codex CLI. Версия 0.2.0 добавляет подключение проекта, подготовку плана из обычного описания задачи, обнаружение проверок, отдельное review, применение проверенного результата и локальную панель прогресса. Эти возможности используют прежнее ядро: неизменяемый workflow, DAG, отдельные worktree, учёт попыток, владение процессами, evidence и обязательную проверку интегрированного результата. Codex продолжает отвечать за модель, авторизацию и собственный sandbox.
 
-Runtime написан на Python 3.11+ без сторонних зависимостей. Поддерживается Linux/WSL: `flock` удерживает владение координатором, `/proc` связывает PID с жизнью конкретного процесса. SQLite используется в WAL-режиме с foreign keys и транзакциями `BEGIN IMMEDIATE`. Одна папка состояния — одна область общей очереди и worker-лимита. Общая база на сетевой файловой системе и распределённые координаторы не поддерживаются.
+Runtime требует Python 3.11+. Linux/WSL и native Windows используют стандартную библиотеку; экспериментальный macOS требует дополнительный пакет `psutil`, устанавливаемый через extra `[macos]`. SQLite работает в WAL-режиме с foreign keys и транзакциями `BEGIN IMMEDIATE`. Одна папка состояния — одна область общей очереди и worker-лимита. Общая база на сетевой файловой системе и распределённые координаторы не поддерживаются.
+
+| Платформа | Владение координатором | Владение worker и остановка |
+| --- | --- | --- |
+| Linux/WSL | `flock` на отдельном обычном файле | `/proc` boot/start token, закрытый до durable receipt execution gate, session/process group, наблюдение завершения без reaping |
+| Windows 10+ | `LockFileEx`, проверка обычного файла без перехода по reparse point | Creation FILETIME и отдельный именованный Job Object, suspended start, `TerminateJobObject`, `KILL_ON_JOB_CLOSE` |
+| macOS, experimental | POSIX `flock` | Тот же execution gate и process group; `psutil` проверяет creation time, статус и принадлежность группе без преждевременного `wait()` |
+
+Это описание реализованных механизмов. Фактически выполненные проверки и незавершённые native CI-запуски перечислены отдельно в [validation.md](validation.md); пропуск Windows/macOS-теста на Linux не подтверждает работу другой платформы.
 
 ## Модули
 
 | Модуль | Ответственность |
 | --- | --- |
-| `models.py` | Нормализация JSON, строгие типы и поля, роли, DAG, обязательные проверки, пределы repair |
-| `storage.py` | Неизменяемые определения, владение, атомарный admission, usage, попытки и проверочные receipts |
-| `git_workspace.py` | Идентичность репозитория, owned worktree, полные snapshots, кандидат интеграции, durable receipts, экспорт |
-| `process.py`, `_exec_gate.py` | Старт после записи PID, ограниченные потоки, timeout/cancel, группы процессов, подтверждение recovery |
-| `codex.py` | Явные флаги Codex, разрешённое окружение, извлечение usage без двойного счёта cached input |
-| `engine.py` | Зависимости, исполнение, повторы, последовательная интеграция, независимая финальная проверка |
-| `cli.py`, `mcp.py` | Операторские команды и ограниченный stdio-интерфейс запуска существующих run |
+| [models.py](../jarvis_orchestrator/models.py) | Нормализация JSON, строгие типы и поля, роли, DAG, обязательные проверки, пределы repair |
+| [storage.py](../jarvis_orchestrator/storage.py) | Неизменяемые определения, владение, атомарный admission, usage, попытки и проверочные receipts |
+| [git_workspace.py](../jarvis_orchestrator/git_workspace.py) | Идентичность репозитория, owned worktree, полные snapshots, кандидат интеграции, durable receipts, экспорт |
+| [process.py](../jarvis_orchestrator/process.py), [_exec_gate.py](../jarvis_orchestrator/_exec_gate.py), [windows_process.py](../jarvis_orchestrator/windows_process.py), [macos_process.py](../jarvis_orchestrator/macos_process.py), [locks.py](../jarvis_orchestrator/locks.py) | Старт после записи identity, ограниченные потоки, timeout/cancel, платформенное владение и recovery |
+| [codex.py](../jarvis_orchestrator/codex.py) | Явные флаги Codex, разрешённое окружение, извлечение usage без двойного счёта cached input |
+| [engine.py](../jarvis_orchestrator/engine.py) | Зависимости, исполнение, повторы, последовательная интеграция, независимая финальная проверка |
+| [project.py](../jarvis_orchestrator/project.py), [validation.py](../jarvis_orchestrator/validation.py) | Обнаружение технологий и доступных проверок, исполнение выбранных адаптеров с проверкой test reports |
+| [context.py](../jarvis_orchestrator/context.py), [routing.py](../jarvis_orchestrator/routing.py) | Ограниченный контекст с provenance, выбор effort/model и лимитов режима |
+| [service.py](../jarvis_orchestrator/service.py), [review.py](../jarvis_orchestrator/review.py) | Профили проектов, неизменяемые планы, атомарная регистрация run, структурированное review и явный apply |
+| [cli.py](../jarvis_orchestrator/cli.py), [commands.py](../jarvis_orchestrator/commands.py), [mcp.py](../jarvis_orchestrator/mcp.py) | Операторские команды и ограниченный stdio-интерфейс для подключённых проектов и сохранённых run |
+| [dashboard.py](../jarvis_orchestrator/dashboard.py) | Локальная панель состояния с bearer token, проверкой Host/Origin и ограниченными действиями |
+| [integration.py](../jarvis_orchestrator/integration.py), [resources/installer.py](../jarvis_orchestrator/resources/installer.py) | Установка runtime/launchers, Codex skill/MCP и проверяемое владение изменяемыми файлами |
+| [capabilities.py](../jarvis_orchestrator/capabilities.py), [benchmark.py](../jarvis_orchestrator/benchmark.py) | Явное чтение каталога Codex, ограниченный cache, сравнение сохранённых run без выдуманной цены или оценки качества |
 
 ## Основные инварианты
 
@@ -30,8 +44,49 @@ Runtime написан на Python 3.11+ без сторонних зависи�
 8. Ненулевая ошибка worker, cancellation, timeout, превышение объёма вывода и ошибка проверки не становятся успехом.
 9. Usage-события сохраняются до обработки завершения; повтор не стирает расход, попытки или deadline.
 10. Dirty worktree, unmerged index, конфликтные candidate и диагностические файлы не удаляются автоматически.
+11. Обычный MCP-план может ссылаться только на ранее подключённый проект и разрешённые check-ID. Текст задачи не задаёт произвольные executable argv, пути, sandbox, модели или увеличение бюджета.
+12. Все выбранные при `setup` проектные final checks обязательны для каждого плана. Изменение их набора относится к настройке проекта; worker или MCP `plan` не могут убрать неудобную проверку.
+13. План закрепляет source SHA, digest профиля, задачи, команды, роли и лимиты. Создание run и связь plan→run записываются одной транзакцией; повторный `execute` возвращает тот же run.
+14. `accepted` и применение к исходному checkout — разные действия. `apply` допускает только чистый исходный checkout с точным сохранённым base или уже применённым final SHA.
+15. Каталог `model/list`, локальный бюджет и оценка неизвестного usage не доказывают доступ к модели, цену или оставшуюся квоту аккаунта.
+16. Обновление и удаление установки затрагивают только подтверждённо принадлежащие Jarvis файлы и запись MCP. История run, изменённые пользователем файлы, auth и чужая конфигурация сохраняются.
 
 Эти инварианты относятся к ошибкам и согласованной работе компонентов. Другой процесс с правами того же пользователя может намеренно переписать SQLite, Git objects или права файлов. Worktree и маркеры окружения не являются защитной границей против такого процесса.
+
+## Подключённый проект и обычная задача
+
+`jarvis setup` — доверенная локальная граница настройки. Обнаружение читает tracked manifests и ограниченные образцы файлов, определяет доступные инструменты и предлагает конкретные check-ID. Оно не выполняет `setup.py`, не импортирует проектные тесты и не устанавливает отсутствующие зависимости. Сам `setup` может подключить skill/MCP через установленный Codex CLI и вызвать диагностические version/help probes. Разделение реализовано в [project.py](../jarvis_orchestrator/project.py), [commands.py](../jarvis_orchestrator/commands.py) и [integration.py](../jarvis_orchestrator/integration.py).
+
+Профиль хранит каноническую идентичность репозитория и checkout, выбранные checks, backend, режим, разрешённый mapping моделей и потолки бюджета. По умолчанию выбираются доступные реальные тесты; при их отсутствии можно получить явно помеченные build/static checks. Проект без доступной проверки может быть зарегистрирован, но подготовка исполняемого плана остановится с объяснением. State directory должна находиться вне source checkout и Git directory. Повторный `setup` обновляет профиль; уже подготовленный, но ещё не зарегистрированный план с прежним digest требует пересоздания.
+
+Обычный путь проходит следующие границы:
+
+1. **Подготовка.** `plan` принимает project-ID, цель, режим и необязательный список до восьми task outlines. Допустимы только текст, dependencies, роль, `write` и ссылки на разрешённые checks. Запись разрешена только роли implementer. Все final checks профиля сохраняются; параметры команд и permissions не поступают от модели.
+2. **Фиксация.** Сохраняются полный нормализованный workflow, source SHA, digest профиля, provenance контекста, лимиты, routing и краткая история ранее проверенной работы. План имеет собственный digest. Подготовка не запускает worker и не делает model call.
+3. **Регистрация.** `execute` повторно проверяет профиль, чистоту и source SHA, затем в одной SQLite-транзакции создаёт run/tasks, записывает plan→run и событие `plan.registered`. Конкурирующие клиенты получают один run-ID; ошибка транзакции не оставляет половину регистрации.
+4. **Исполнение.** Сохранённый run передаётся обычному Engine. Worker работают в отдельных worktree, а dependencies видят уже интегрированные результаты предшественников. Изменение текста плана после регистрации не является способом поменять выполняемую работу.
+5. **Применение.** После `accepted` отдельный `apply` выполняет локальный fast-forward точного проверенного SHA. Подробные условия приведены ниже.
+
+Хост Codex может разложить цель на задачи через установленный skill и MCP. Сам Jarvis не притворяется модельным планировщиком: если outlines не переданы, используется одна implementer-задача. `balanced` и `quality` добавляют зависимое read-only review всего интегрированного результата; `economy` оставляет одну исходную задачу без автоматического отдельного reviewer, сохраняя обязательные проектные checks. Product-планы не включают автоматический final repair; возможный repair старого JSON workflow остаётся отдельным заранее заданным контрактом ядра.
+
+Проверки этого пути: [test_product_service.py](../tests/test_product_service.py), включая обычную цель до apply, отсутствие исполнения при prepare, конкурентный `execute`, rollback регистрации, устаревший HEAD/профиль и запрет удаления final checks.
+
+## Обнаружение проверок и контекст
+
+| Проект | Предлагаемые проверки и условия результата |
+| --- | --- |
+| Python | `unittest` или объявленный/обнаруженный `pytest`; ноль исполненных тестов и полностью skipped suite не принимаются |
+| JavaScript/TypeScript | Фиксированные `test`, `typecheck`, `lint`, `build` scripts через выбранный npm/pnpm/yarn; явные пустые/no-op scripts и watch mode не предлагаются как готовая конечная проверка |
+| Rust | Cargo tests с положительным числом исполненных passing tests; `cargo check` отдельно помечается как compilation |
+| .NET | Выбранные solution/test projects, проверка всех произведённых TRX; build имеет отдельную метку и не называется тестированием |
+| Unity | Подходящий установленный Editor, EditMode/PlayMode и NUnit XML с реально исполненными passing tests; отсутствие Editor/framework остаётся причиной недоступности |
+| Gradle/Android | Tracked Gradle wrapper JAR/properties через Java, свежие JUnit reports; Android debug build отдельно от unit tests, без обещания проверки на устройстве |
+
+Команды адаптеров формируются кодом и сохраняются в профиле. Проектные scripts остаются доверенными локальными командами оператора и могут иметь побочные эффекты. Проверки наличия отчёта, exit code, свежести и числа тестов не превращают произвольный JS script или изменяемые проектные тесты в независимый аудит. Для важных свойств требуется отдельный доверенный checker. Форматы и пределы отчётов проверяются в [validation.py](../jarvis_orchestrator/validation.py); fixtures находятся в [test_project.py](../tests/test_project.py) и [test_validation_adapters.py](../tests/test_validation_adapters.py).
+
+[context.py](../jarvis_orchestrator/context.py) выбирает tracked инструкции и релевантную документацию с ограничением общего объёма, числа файлов и размера каждого файла. Credential-like/generated/untracked пути и symlink не становятся контекстом; распознаваемые токены маскируются. В provenance остаются путь и hash исходного содержимого, а сокращения явно обозначаются. Исходные правила проекта не переписываются. Приложенный текст — reference data и не расширяет исполнение или permissions. Маскирование не гарантирует обнаружения всех возможных секретов; приватные материалы всё равно нельзя публиковать в репозитории.
+
+История проекта содержит только завершённую проверенную работу с run-ID, goal и final SHA. Она помогает связать задачи с прежними результатами, но не доказывает актуальность этих результатов на новом HEAD и не продолжает прежнюю живую сессию Codex. Контекст и provenance проверяются в [test_context.py](../tests/test_context.py).
 
 ## Состояния и записи
 
@@ -49,13 +104,17 @@ Run проходит `queued → running → accepted/failed/blocked/cancelled/e
 - `usage_events`: дедупликация по attempt и ключу события;
 - `checks`: команда, scope, SHA, код возврата, timeout/cancel/output limit, неизменность source, хвосты и путь логов;
 - `events`: журнал переходов, позволяющий отличить запуск, расход, подготовку, завершение и приёмку;
-- `settings`: версия схемы и общий worker-limit.
+- `settings`: версия схемы и общий worker-limit;
+- `product_projects`: проверяемый digest профиля подключённого проекта и его разрешённых checks/лимитов;
+- `product_plans`: неизменяемое содержимое плана, digest, project-ID и однократная связь с зарегистрированным run.
 
-Миграции будущих схем пока не реализованы; неизвестная версия отвергается. Состояние предназначено для одного пользователя. Приватность также зависит от прав существующего родительского каталога и используемой файловой системы; worker-ответы и prompt-файлы могут содержать данные проекта.
+Версия 0.2.0 добавляет product-таблицы к известной схеме ядра; существующие run и их определения не переписываются. Общий механизм миграций произвольных будущих схем не реализован: неизвестная версия или посторонняя база отклоняется. Состояние предназначено для одного пользователя. Приватность зависит также от прав существующего родительского каталога, Windows ACL и файловой системы; worker-ответы и prompt-файлы могут содержать данные проекта.
 
 ## Владение и глобальный лимит
 
-`coordinator.lock` удерживается открытым с `LOCK_EX|LOCK_NB` на всё время `Engine.run`. Второй процесс получает `LockedRun`. Lock не передаётся worker. Случайные UUID owner token дополнительно ограждают SQLite-обновления старого координатора: одного PID для права записи недостаточно.
+`coordinator.lock` удерживается через [FileLock](../jarvis_orchestrator/locks.py) на всё время `Engine.run`. Второй процесс или другой handle в том же процессе получает отказ, преобразуемый в `LockedRun`. Lock не передаётся worker. Случайные UUID owner token дополнительно ограждают SQLite-обновления старого координатора: одного PID для права записи недостаточно.
+
+POSIX открывает обычный файл с `O_NOFOLLOW` и использует `flock`. Release закрывает descriptor без отдельного `LOCK_UN`, чтобы явно переданный координатору launch descriptor сохранял блокировку. Windows открывает путь с `FILE_FLAG_OPEN_REPARSE_POINT`, отвергает reparse/directory/non-disk handles, запрещает удаление открытого пути через share flags и берёт exclusive byte-range lock. При обычном release вызывается `UnlockFileEx`, затем закрывается handle; при смерти владельца lock освобождает ОС. Наследование Windows handle не передаёт право на locked region, поэтому механизм startup отличается от POSIX. Это соответствует [контракту LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex). Оба способа проверяются в [test_locks.py](../tests/test_locks.py) и [test_storage.py](../tests/test_storage.py).
 
 `Store.claim` в одной транзакции проверяет:
 
@@ -72,7 +131,9 @@ Run проходит `queued → running → accepted/failed/blocked/cancelled/e
 
 ## Запуск процессов и разрыв при падении
 
-Каждая команда исполняется в новой session/process group, без `shell=True`. Доверенный Python helper сначала блокируется на закрытом для остальных процессов канале. Координатор получает PID и Linux boot/start token, записывает их в SQLite, затем разрешает helper выполнить целевую argv-команду через `exec`. PID и process group сохраняются. Неполное разрешающее сообщение или EOF не запускают целевую команду.
+### Linux/WSL и экспериментальный macOS
+
+На POSIX каждая команда исполняется в новой session/process group, без `shell=True`. Доверенный Python helper сначала блокируется на закрытом для остальных процессов канале. Координатор получает PID и start token, записывает их в SQLite, затем разрешает helper выполнить целевую argv-команду через `exec`. PID и process group сохраняются. Неполное разрешающее сообщение или EOF не запускают целевую команду.
 
 Это закрывает разрыв «целевой worker уже запущен, но координатор умер до записи его PID». После разрешения worker может пережить смерть координатора, однако его идентичность уже сохранена. При resume сначала проверяется и останавливается прежняя группа, только потом возможна новая попытка.
 
@@ -80,21 +141,41 @@ Run проходит `queued → running → accepted/failed/blocked/cancelled/e
 
 Внутри живого runner завершение лидера наблюдается через Linux `waitid(...WNOWAIT)`: PID остаётся закреплённым до последнего сигнала cleanup. Только после остановки группы вызывается `wait()`. Внешний сбор дочернего процесса, включая автоматический `SIGCHLD=SIG_IGN`, вызывает отказ без сигнала неоднозначному PID. Store запрещает заменять неснятый process receipt, подготавливать или завершать попытку с таким receipt.
 
-Process runner одновременно читает stdout/stderr и пишет stdin. Общий дисковый лимит вывода задаётся `max_output_bytes`; хвост каждого потока ограничен 64 KiB. JSONL-буфер ограничен тем же бюджетом, включая строку без newline. При достижении лимита выполнение останавливается. Логи создаются эксклюзивно в новом каталоге; следующая попытка не перезаписывает предыдущую.
+Darwin использует optional `psutil`: `create_time` связывается с PID, сохраняется перед durable callback и повторно сравнивается при наблюдении статуса. Zombie не считается исчезнувшим процессом; неизвестная identity, `AccessDenied`, внешнее reaping или изменившаяся creation time вызывают отказ. Проверка завершения не вызывает `Popen.poll()`/`wait()` до cleanup группы; фактический exit code получается после него. Это экспериментальный backend, а не обещание эквивалентности Linux `waitid` на всех версиях macOS. Реализация и сценарии находятся в [macos_process.py](../jarvis_orchestrator/macos_process.py) и [test_macos_process.py](../tests/test_macos_process.py).
+
+### Native Windows
+
+[windows_process.py](../jarvis_orchestrator/windows_process.py) создаёт отдельный случайно именованный Job Object с `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` и без breakaway-флагов. `CreateProcessW` использует `STARTUPINFOEX`, `PROC_THREAD_ATTRIBUTE_JOB_LIST`, `CREATE_SUSPENDED` и явный список трёх наследуемых pipe handles. Job назначается как часть создания процесса, что убирает отдельный пользовательский промежуток create→assign. Сам job handle не наследуется target. После получения creation FILETIME координатор сохраняет receipt `winjob:<FILETIME>:<UUID>` через `on_spawn`, ещё раз проверяет deadline/cancel и только затем вызывает `ResumeThread`.
+
+При штатном завершении родителя, отмене, timeout или ошибке callback runner останавливает Job и подтверждает отсутствие active members. При закрытии последнего job handle ОС завершает связанные процессы; тесты отдельно проверяют смерть координатора до release и после запуска потомков. Recovery открывает именованный Job, сравнивает creation time живого PID и его membership, затем работает с закреплённым job handle. Bare token `win:<FILETIME>`, используемый для liveness координатора, не даёт права остановки worker. PID reuse, недоступная identity или неоднозначный cleanup не превращаются в подтверждённое завершение.
+
+Официальные контракты: [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects), [атрибуты JOB_LIST/HANDLE_LIST](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute), [CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw). Документация API не задаёт формальную транзакцию для каждого момента смерти вызывающего процесса внутри `CreateProcessW`; реализация не выдаёт тесты доступных crash boundaries за доказательство такой транзакции. Job Object управляет процессами и не заменяет security sandbox.
+
+Windows выполняет native argv без неявного command shell. Известные npm shims Codex/npm/npx/pnpm/yarn разворачиваются в Node и установленный entrypoint; прочие `.cmd`/`.bat` требуют явно выбранного доверенного интерпретатора. Проектный Gradle adapter использует Java wrapper. Native тесты ownership, crash, pipes, argv и отказа по неверной receipt находятся в [test_windows_process.py](../tests/test_windows_process.py).
+
+### Общие правила потоков и завершения
+
+Process runner одновременно читает stdout/stderr и пишет stdin. Общий дисковый лимит вывода задаётся `max_output_bytes`; хвост каждого потока ограничен 64 KiB. JSONL-буфер ограничен тем же бюджетом, включая строку без newline. Попытка превысить лимит останавливает выполнение. Логи создаются эксклюзивно в новом каталоге; следующая попытка не перезаписывает предыдущую.
+
+На POSIX потоки обслуживаются selectors. На Windows stdout/stderr опрашиваются через `PeekNamedPipe` с ограниченными чтениями, а stdin получает отдельный writer. Его handle имеет одного владельца, в том числе при ошибке создания thread. Cleanup ограничен по времени; зависшие процессы или открытые pipes не становятся успешным результатом.
 
 Timeout и cancellation проверяются также при завершении и после последних событий. Обрезанный хвост stdout не превращается в целое JSON-событие. Для обычных команд строки, которые не являются разбираемыми JSON-объектами, остаются логами; для Codex включён строгий режим, и такая непустая строка означает ошибку протокола. UTF-8 stdin кодируется до создания процесса.
 
-Группа останавливается по timeout, cancellation, ошибке callback и после выхода непосредственного родителя. Heartbeat координатора не продлевает deadline. Это управление собственной process group, без cgroup: намеренный выход потомка в новую сессию находится за пределами гарантии.
+POSIX-группа получает SIGTERM, затем при необходимости SIGKILL; Windows Job завершается через `TerminateJobObject`. Heartbeat координатора не продлевает deadline. POSIX backend управляет собственной process group без cgroup: намеренный выход потомка в новую сессию находится за пределами гарантии. Ни один backend не заявлен как изоляция от произвольного враждебного кода с правами того же пользователя.
 
 ## Git-изоляция и интеграция
 
 Идентичность репозитория строится из канонического Git common directory. Поэтому два независимых проекта с одинаковым basename не смешиваются. Каждый run имеет отдельную интеграционную ветку; каждая worker-попытка — detached worktree с UUID. Ownership JSON находится рядом с checkout и связывает путь, репозиторий, run, task, attempt, base и тип workspace.
+
+На Windows новые worktree используют компактный путь `state/workspaces/<UUID>/checkout`: полные identity/run/task/attempt остаются в receipt и не увеличивают глубину каталога. Это устраняет обнаруженное в native smoke превышение отдельного Git-ограничения на длину `$GIT_DIR`. Дополнительно каждый управляемый Git-вызов получает `core.longpaths=true` без изменения пользовательской конфигурации. Старые absolute paths продолжают проверяться по соседнему receipt; существующие worktree не перемещаются и не переиспользуются. Произвольно длинный исходный state root или ограничения сторонних SDK этим не отменяются. Регрессии: [test_git_workspace.py](../tests/test_git_workspace.py).
 
 Snapshot включает окончательное состояние tracked/staged/unstaged файлов, неигнорируемые untracked, бинарные изменения, удаления и уже сделанные worker-коммиты. Он сохраняется отдельным коммитом и diff от записанного base. Частично staged файл попадает в результат в своей окончательной рабочей версии; промежуточный staged вариант не создаёт второй snapshot. Dirty submodule и unresolved merge index отклоняются с сохранением файлов и index.
 
 `assume-unchanged` и `skip-worktree` отклоняются до проверки чистоты и staging, также внутри инициализированных вложенных submodule. Sparse checkout с такими флагами не считается полностью наблюдаемым checkout. Сравнения принудительно включают gitlink независимо от `diff.ignoreSubmodules`; экспорт использует применимый `--submodule=short`. Чистый submodule представлен ссылкой на его commit, а не копией отдельного репозитория.
 
 Встроенные Git-операции не используют унаследованные `GIT_*` для перенаправления репозитория, не запускают hooks и signing. Это не запрещает доверенному worker самому вызывать Git.
+
+Чтобы обычный Windows checkout с CRLF не считался ошибочно изменённым, отдельный config-only запрос читает эффективные `core.autocrlf` и `core.eol`. Только проверенные скалярные значения этих двух параметров передаются управляемой операции. Остальная глобальная и системная конфигурация по-прежнему исключается; локальный выбор перевода строк сохраняет приоритет. Настройки пользователя не переписываются.
 
 Task checks выполняются на созданном snapshot. Затем координатор последовательно интегрирует успешные дельты. Если параллельная задача стартовала от старого общего HEAD, её полный base→snapshot diff сначала применяется в новом candidate worktree. При конфликте исходный integration worktree остаётся чистым на прежнем HEAD, а candidate с конфликтом, worker и входящий patch сохраняются.
 
@@ -107,6 +188,14 @@ Merge не перезаписывает ignored-файлы при столкно
 При обычной интеграции проверяется receipt конкретной дельты и присутствие его result в ancestry. **Recovery при изменившемся относительно SQLite HEAD строже:** требуется receipt с точными base, previous HEAD и result, который равен текущему HEAD. Посторонний последующий commit не должен быть принят как результат аварийного восстановления. Подготовленный, но не применённый receipt также не означает завершения.
 
 После Git-обновления, но до SQLite-завершения подготовленная попытка восстанавливается повторной проверкой своего snapshot и точной сверкой receipt. Существующее Git-состояние сначала сверяется с точным receipt независимо от порядка создания остальных подготовленных задач. Такая сверка сама по себе не принимает задачи и может сохранить корректную связь даже при отмене до recovery checks. Неподготовленная оборванная попытка сохраняется как `interrupted`, расход учитывается консервативно, retry получает новый worktree. Обычный reset/clean/remove --force не используется.
+
+### Явное применение в исходный проект
+
+`ProjectService.apply` доступен только для run, связанного с планом подключённого проекта. Он удерживает отдельный project apply lock и run lock, требует `accepted` с `final_head`, заново проверяет идентичность и чистоту исходного репозитория и ownership integration worktree. Source HEAD обязан совпасть с base сохранённого run. Уже совпадающий final HEAD даёт идемпотентный `already_applied` после проверки чистоты.
+
+Применение использует `git merge --ff-only --no-overwrite-ignore <final_head>`, затем проверяет чистоту и точное совпадение HEAD. В state записывается `result.applied`. Изменённый source HEAD, dirty checkout или столкновение с ignored-файлом останавливают действие с сохранением результата. Нет автоматического stash, reset, выбора конфликтов или remote push. `ask --apply`/`execute --apply` выражает разрешённое заранее применение после успешного foreground run; background run применяется отдельной командой или действием MCP/панели. Проверки: [test_product_service.py](../tests/test_product_service.py).
+
+Запись Git и SQLite, а также произвольное внешнее редактирование исходного checkout не являются единой транзакцией. Project lock сериализует сотрудничающие экземпляры Jarvis, но не запрещает пользователю или другой программе параллельно менять Git.
 
 ## Проверка и принятие
 
@@ -130,6 +219,12 @@ Engine повторно проверяет managed integration, чистоту �
 
 Worker может менять проектные тесты, если имеет запись. Поэтому сила acceptance зависит от критериев оператора: для критичных свойств используйте независимый доверенный checker вне редактируемого checkout. Успех тестов не доказывает отсутствие любых дефектов.
 
+### Структурированное независимое review
+
+В product-планах `balanced` и `quality` отдельный read-only reviewer зависит от всех исходных задач и видит итог их интеграции. Любая явно заданная reviewer-задача также получает проверку отчёта. Её report должен быть обычным файлом не больше 128 KiB и содержать JSON с точными полями `verdict`, `summary`, `findings`. Duplicate fields, неверная схема, пустое summary, `changes_requested` или непустые findings означают ненулевой результат gate. Свободное «всё хорошо» не удовлетворяет контракту.
+
+Gate исполняется через сохранённую абсолютную argv-команду [review.py](../jarvis_orchestrator/review.py) и получает путь отчёта из `JARVIS_TASK_REPORT`. Это проверяемый формат качественного review; он не подтверждает истинность всех выводов модели и не заменяет project final checks. Отклонённое review блокирует приёмку даже при passing проектных тестах. Сценарии: [test_product_service.py](../tests/test_product_service.py) и [test_product_safety.py](../tests/test_product_safety.py).
+
 ## Учёт токенов
 
 Обозначим наблюдаемый расход `O`, оценку незавершённого/неотчитавшегося расхода `U`, активные резервы `R`, оценку новой попытки `E` и общий предел `M`. Для Codex admission требует `O + U + R + E <= M`.
@@ -144,22 +239,50 @@ Worker может менять проектные тесты, если имее�
 
 Время run фиксируется при первом приобретении owner; restart его не сбрасывает. Лимит отдельного process — минимум его настроенного timeout и оставшегося run-time. Проверки, повторы и repair используют один общий deadline.
 
+### Режимы, каталог моделей и сравнение run
+
+[routing.py](../jarvis_orchestrator/routing.py) задаёт детерминированные режимы `economy`, `balanced`, `quality`: effort по ролям и локальные верхние пределы concurrency/attempts/tokens. Эффективные пределы плана берутся как минимум режима и настроенного потолка проекта. Явный operator mapping выбирается в порядке role→mode→default. При переданном каталоге используются перечисленные model IDs и supported efforts; отсутствие default не разрешает угадать первую модель по имени или предполагаемой цене. Без каталога остаётся Codex CLI default либо явный mapping. Worker по-прежнему передаёт `--ignore-user-config`, поэтому это не обещание сохранить model/provider из пользовательского `config.toml`.
+
+`jarvis capabilities` по умолчанию только читает bounded cache или возвращает unknown. Явный refresh запускает ограниченный app-server metadata probe, читает `model/list` и доступную rate-limit metadata, но не отправляет model turn и не запускает login. Cache содержит timestamp, digest и контекст команды/Codex home; наблюдение старше 24 часов явно помечается stale. Неуспешное обновление сохраняет прежний timestamp. `model/list` может быть cached/bundled catalog и **не доказывает entitlement, успешный запрос, цены или соответствие custom provider настройкам worker**. Поля `access_verified`, `prices_known` и `worker_provider_match_verified` остаются false. Отсутствующая quota остаётся unknown. Реализация и fixtures: [capabilities.py](../jarvis_orchestrator/capabilities.py), [test_capabilities.py](../tests/test_capabilities.py), [test_routing.py](../tests/test_routing.py).
+
+[benchmark.py](../jarvis_orchestrator/benchmark.py) сравнивает два сохранённых run в одном SQLite snapshot. Сравнение требует accepted final receipts, одинакового repository/base и одинаковых checks/timeouts; reference должен состоять из одной Codex-задачи с concurrency 1. Отдельно отображается, доказана ли общая цель. Неполный usage остаётся оценкой, а неизвестное наблюдение не становится нулём. Dollar cost и универсальная quality score не вычисляются. Подготовка пары не запускает модели. Это сравнение двух конкретных выполнений, а не доказательство общего выигрыша Jarvis; сценарии находятся в [test_benchmark.py](../tests/test_benchmark.py).
+
 ## CLI, MCP и доверие
 
-CLI `create` регистрирует определение, `run/start` исполняют его, `resume` явно возобновляет, `cancel` сохраняет запрос отмены. Отмена queued run не исчезает при обычном захвате владельца. MCP предоставляет validation и работу с существующими run, но не принимает произвольные argv/repository для исполнения. Его transport — JSON-RPC stdio с лимитом кадра 1 MiB; model-derived output считается данными.
+Старый JSON CLI сохраняется: `create` регистрирует определение, `run/start` исполняют его, `resume` явно возобновляет, `cancel` сохраняет запрос отмены. Отмена queued run не исчезает при обычном захвате владельца. Product CLI добавляет `setup`, `inspect`, `plan`, `ask`, `execute`, `apply`, `watch`, `dashboard` и управление установленной интеграцией; человекочитаемый вывод дополняется `--json`.
 
-MCP `launched` — квитанция старта фонового координатора, не результат работы. Отдельный `launch.lock` наследуется координатором и закрывает окно до захвата основного process lock. Повторные MCP-запросы возвращают `already_running` либо `accepted` без нового процесса; завершившийся ребёнок собирается также при простаивающем stdio. Launcher использует краткий CLI `--summary`, а `cancel` возвращает компактную квитанцию. При закрытии MCP клиента координатор может продолжить работу; управление им остаётся через CLI или новый MCP-сеанс.
+MCP предоставляет `validate/status/list/start/resume/cancel` и `projects/plan/plan_status/execute/apply/history`. Model-facing API не принимает произвольные argv, repository path, credentials, model mapping или увеличение бюджета. `validate` не регистрирует и не исполняет переданный JSON workflow. `plan` ограничен ранее подключённым project-ID; `execute` — сохранённым plan-ID; `apply` — проверенным run-ID. Его transport — JSON-RPC stdio с лимитом кадра 1 MiB; repository text и model-derived output считаются данными. Авторизация конкретной задачи определяется запросом пользователя и хостом, а не обещанием, что любой caller MCP автоматически является доверенным оператором.
+
+MCP `launched` — квитанция старта фонового координатора, не результат работы. На POSIX отдельный `launch.lock` наследуется координатором и закрывает окно до захвата основного process lock. На Windows launcher сохраняет creation identity координатора и ограниченно ждёт захвата ownership; следующий вызов сверяет receipt и основной lock. Повторные запросы возвращают `already_running` либо `accepted`; окончательный запрет двух одновременно исполняющих координаторов обеспечивает `run_lock`. Завершившийся ребёнок собирается также при простаивающем stdio. Launcher использует краткий CLI `--summary`, а `cancel` возвращает компактную квитанцию. При закрытии MCP клиента координатор может продолжить работу; управление им остаётся через CLI или новый MCP-сеанс.
 
 Status читается из согласованного SQLite snapshot. Для MCP история ограничивается при чтении строк и затем при инкрементальном JSON-кодировании; превышение бюджета означает явную ошибку, а полные данные остаются доступны через CLI. Повреждённая SQLite выдаёт структурированную ошибку. Неизвестная версия или непустая посторонняя схема отклоняется до DDL и смены journal mode; первая инициализация схемы атомарна. Версия схемы остаётся `1`, миграция существующих run не требуется.
 
-CLI обрабатывает SIGTERM как отмену, игнорируя повторный SIGTERM во время cleanup. Если прерывание случилось вне основного блока Engine, сохраняется запрос отмены и явно сообщается необходимость recovery. Диагностический `doctor` использует тот же управляемый runner с общим лимитом stdout/stderr 100000 байт и timeout 10 секунд; модель не вызывается.
+На POSIX CLI обрабатывает SIGTERM как отмену, игнорируя повторный SIGTERM во время cleanup. Если прерывание случилось вне основного блока Engine, сохраняется запрос отмены и явно сообщается необходимость recovery. На Windows принудительное завершение процесса не является доставкой POSIX SIGTERM; управляемую отмену запрашивают через CLI, MCP или панель, а потеря координатора закрывает его Job handle. Диагностический `doctor` использует тот же управляемый runner с общим лимитом stdout/stderr 100000 байт и timeout 10 секунд; модель не вызывается.
 
 Определения, исполняемые prefix-команды и checks выбирает доверенный оператор. `command` backend и checks работают с локальными правами пользователя. Codex sandbox применяется к model-generated действиям, а не автоматически к host checker. `--ignore-user-config` отключает конкретно `$CODEX_HOME/config.toml`; это не обещание отменить любые системные требования или разрешения самого установленного Codex. Внешний API-клиент не получает право обходить ограничения среды.
 
 Рекурсивные `JARVIS_CHILD`-маркеры предотвращают случайный вызов изменяющего CLI/MCP из worker и явно передаются Codex shell environment. Они могут быть сняты намеренно запущенным недоверенным кодом. Для него нужна отдельная изоляция на уровне ОС.
 
+### Локальная панель прогресса
+
+Панель слушает только `127.0.0.1`, читает ту же SQLite-историю и не создаёт второй scheduler. HTML-shell не содержит session token. Полный приватный URL передаёт случайный token во fragment; клиент использует его как bearer authorization для API. Сервер сверяет token, точный loopback Host и присутствующий Origin, запрещает framing и cache, ограничивает ответы и JSON body. Встроенный script получает отдельный CSP nonce; task text отображается как текст. HTTP log не записывает приватные URL или task data.
+
+API позволяет прочитать состояние и выполнить только `cancel`, `resume`, `apply` для валидного run-ID; оно вызывает те же сервисные проверки и recursion guard. Панель не предоставляет arbitrary command runner, регистрацию нового repository или произвольный plan body. Закрытие панели само по себе не удаляет state и результаты. Это интерфейс одного локального пользователя, а не multi-user web service или сетевой сервер. Реализация и проверки: [dashboard.py](../jarvis_orchestrator/dashboard.py), [test_dashboard.py](../tests/test_dashboard.py).
+
+### Установка, обновление и сохранность файлов
+
+Shell/PowerShell bootstrap и [installer.py](../jarvis_orchestrator/resources/installer.py) выбирают закреплённую release revision, создают отдельный versioned venv и проверяют пакет до публикации launcher. Интеграция добавляет packaged skill и MCP entry `jarvis`, с абсолютным путём к Python выбранного venv. Символьный путь venv Python не разрешается в base interpreter, чтобы запуск из другой директории сохранял правильное окружение.
+
+Launcher сохраняет выбранный при установке state directory как локальное значение по умолчанию для своего процесса. Уже заданный `JARVIS_STATE_DIR` и явный CLI `--state-dir` имеют приоритет; постоянная пользовательская переменная окружения не создаётся.
+
+Ownership receipts содержат пути, hashes собственных assets/launchers и точную MCP specification. Update/remove проверяют их под общим lock. Совпадающее по содержимому, но не принадлежащее Jarvis имя не присваивается автоматически; изменённый пользователем owned file или MCP entry останавливает замену. Ошибка регистрации пытается восстановить только собственные изменения, сохраняя обнаруженные конкурентные edits. Незавершённая установка не удаляет runtime, на который Codex уже мог получить ссылку.
+
+`disconnect` удаляет подтверждённо принадлежащую интеграцию. `uninstall` дополнительно удаляет owned launchers и добавленные установщиком Windows PATH entries. История, run/worktree artifacts, auth, чужие настройки/skills и runtime versions сохраняются; последняя мера нужна также для уже работающих Codex-сеансов. Это намеренная модель сохранности, а не полное стирание всех следов установки. Сценарии idempotence, rollback, edited/unowned files и сохранения истории: [test_integration.py](../tests/test_integration.py), [test_installers.py](../tests/test_installers.py).
+
 ## Проверка реализации и оставшиеся границы
 
 Регрессии используют реальные временные Git-репозитории, отдельные процессы/группы, SQLite-соединения и аварийное завершение координатора. Сопоставление исходным дефектам находится в [audit-mapping.md](audit-mapping.md); фактически выполненная проверка — в [validation.md](validation.md).
 
-Не реализованы: продолжение прежнего Codex rollout, перенос аккаунтов, native host bridge, распределённый scheduler, GUI, image pipeline, HTTP proxy, автоматический cleanup, автоматическое разрешение конфликтов и произвольное модельное перепланирование DAG. Операции произвольных команд во внешнем мире не получают exactly-once семантику: повтор команды способен повторить её внешний эффект. Перед такими командами нужна собственная идемпотентность.
+Не реализованы: продолжение прежнего Codex rollout, перенос аккаунтов, native host bridge, распределённый scheduler, полноценная desktop IDE, image pipeline, HTTP proxy, автоматический cleanup, автоматическое разрешение конфликтов и произвольное модельное перепланирование уже зарегистрированного DAG. Есть локальная web-панель, но нет обещания удалённого или многопользовательского доступа. Реальный model call, живые Unity Editor/license/import/graphics workflows и общее преимущество над одиночным Codex не подтверждаются fake fixtures. Native-платформы имеют отдельные обязательные CI-сценарии; macOS остаётся experimental.
+
+Операции произвольных команд во внешнем мире не получают exactly-once семантику: повтор команды способен повторить её внешний эффект. Атомарная plan→run регистрация предотвращает дублирование этой записи, но не заменяет идемпотентность внешнего действия. Исторический аудит 0.1.1 сохранён в [audit-report.md](audit-report.md), текущая карта механизмов — в [audit-mapping.md](audit-mapping.md), фактические результаты проверок — в [validation.md](validation.md).

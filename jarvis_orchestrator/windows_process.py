@@ -206,10 +206,14 @@ def _terminate(job) -> None:
         raise _error("Terminating managed job")
 
 
-def _finish_job(job) -> bool:
+def _finish_job(job, process=None) -> bool:
     _terminate(job)
     deadline = time.monotonic() + _CLEANUP_LIMIT
-    while _active_processes(job):
+    # Job accounting can reach zero before the terminated process handle is
+    # signalled. Keep the pinned leader handle until both observations agree;
+    # otherwise a protocol error could return while its target still appears
+    # live to immediate recovery/receipt checks.
+    while _active_processes(job) or (process is not None and _exit_code(process) is None):
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.01)
@@ -244,7 +248,7 @@ def stop_owned_process(pid: int, start_token: str | None) -> bool:
             contained = wintypes.BOOL()
             if not _kernel.IsProcessInJob(process, job, ctypes.byref(contained)) or not contained.value:
                 return False
-        return _finish_job(job)
+        return _finish_job(job, process)
     except (OSError, ProcessError):
         return False
     finally:
@@ -384,7 +388,7 @@ def _launch_suspended(argv: list[str], cwd: str | Path, env: Mapping[str, str]) 
         # KILL_ON_JOB_CLOSE also covers failures after creation, before receipt.
         try:
             if launch.job and launch.process:
-                if not _finish_job(launch.job):
+                if not _finish_job(launch.job, launch.process):
                     raise ProcessError("Suspended Windows job cleanup could not be confirmed.")
         finally:
             launch.close()
@@ -584,7 +588,7 @@ def run_process(
                 raise ProcessError("Command left live processes or open pipes after Windows job cleanup.")
             if not received:
                 time.sleep(0.005)
-        if not _finish_job(launch.job):
+        if not _finish_job(launch.job, launch.process):
             raise ProcessError("Managed Windows job did not terminate; task cannot be accepted.")
         job_finished = True
         if cancel is not None and cancel():
@@ -599,7 +603,7 @@ def run_process(
         cleanup_error = None
         if launch is not None:
             try:
-                if not job_finished and not _finish_job(launch.job):
+                if not job_finished and not _finish_job(launch.job, launch.process):
                     cleanup_error = ProcessError("Windows job cleanup could not be confirmed; keep its process receipt.")
             except BaseException as error:
                 cleanup_error = error

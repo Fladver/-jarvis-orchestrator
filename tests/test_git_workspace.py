@@ -56,7 +56,7 @@ class WorkspaceTests(unittest.TestCase):
         return snapshot_changes(path, base or self.base, path.parent / "artifacts")
 
     def test_inspection_requires_clean_source_and_uses_full_identity(self):
-        self.assertEqual(self.info["root"], str(self.repo))
+        self.assertEqual(self.info["root"], str(self.repo.resolve()))
         self.assertEqual(len(self.info["identity"]), 64)
         (self.repo / "new.txt").write_text("keep me")
         with self.assertRaises(GitError):
@@ -116,12 +116,12 @@ class WorkspaceTests(unittest.TestCase):
                                                attempt_id, self.base)["path"])
             self.assertEqual(len({primary, task, other}), 3)
             for path in (primary, task, other):
-                relative = path.relative_to(self.state)
+                relative = path.relative_to(self.state.resolve())
                 self.assertEqual(len(relative.parts), 3)
                 self.assertEqual(relative.parts[0], "workspaces")
                 self.assertRegex(relative.parts[1], r"^[0-9a-f]{32}$")
                 self.assertEqual(relative.parts[2], "checkout")
-                self.assertLess(len(str(path)), len(str(self.state)) + 60)
+                self.assertLess(len(str(path)), len(str(self.state.resolve())) + 60)
             record = validate_workspace(task, run_id=run_id, kind="task",
                                         base_sha=self.base, attempt_id=attempt_id)
             self.assertEqual(record["task_id"], task_id)
@@ -410,7 +410,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
                                      "GIT_INDEX_FILE": str(other / "alternate-index")}):
             actual = inspect_repository(self.repo)
-            self.assertEqual(actual["root"], str(self.repo))
+            self.assertEqual(actual["root"], str(self.repo.resolve()))
             self.assertEqual(actual["identity"], self.info["identity"])
             task = self.task()
             (task / "own.txt").write_text("own repo")

@@ -51,7 +51,7 @@ class ContextTests(unittest.TestCase):
         result = collect_context(self.repo, 'Implement network retry backoff')
         self.assertIn('Networking retries', result['text'])
         self.assertEqual(result['sources'][0]['path'], 'AGENTS.md')
-        self.assertEqual(result['sources'][0]['sha256'], hashlib.sha256(rules.encode()).hexdigest())
+        self.assertEqual(result['sources'][0]['sha256'], hashlib.sha256((self.repo / 'AGENTS.md').read_bytes()).hexdigest())
         self.assertEqual(result['sources'][0]['hash_scope'], 'full_file')
         self.assertEqual(result['sources'][0]['scope'], '.')
         self.assertEqual(len(result['repository_head']), 40)
@@ -108,7 +108,7 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn('x' * 30, result['text'])
         self.assertIn('REDACTED', result['text'])
         self.assertTrue(result['sources'][0]['redacted'])
-        self.assertEqual(result['sources'][0]['sha256'], hashlib.sha256(text.encode()).hexdigest())
+        self.assertEqual(result['sources'][0]['sha256'], hashlib.sha256((self.repo / 'README.md').read_bytes()).hexdigest())
 
     def test_relative_rules_links_remain_tracked_and_scoped(self):
         self.write('sub/AGENTS.md', '[policy](../policy.rst) [secret](../.env) [external](https://example.invalid/x)')
