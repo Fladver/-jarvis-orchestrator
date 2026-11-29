@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarvis-orchestrator"
+version = "0.1.0"
+description = "Durable Codex CLI workflows with preserved Git worktrees and independent verification"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+authors = [{name = "Fladver contributors"}]
+dependencies = []
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
+
+[project.scripts]
+jarvis-orchestrator = "jarvis_orchestrator.cli:main"
+
+[project.urls]
+Source = "https://github.com/Fladver/-jarvis-orchestrator"
+Issues = "https://github.com/Fladver/-jarvis-orchestrator/issues"
+Documentation = "https://github.com/Fladver/-jarvis-orchestrator/blob/main/README.md"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["jarvis_orchestrator*"]

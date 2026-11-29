@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime data belongs outside the source repository.
+.jarvis/
+.jarvis-state/
+demo-output/
+*.sqlite3
+*.sqlite3-*
+
+# Local authentication and environment files are not source artifacts.
+.codex/
+.env
+.env.*
+!.env.example

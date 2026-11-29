@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "name": "edit-project-name-before-live-run",
+  "backend": {"kind": "codex", "argv": ["codex"]},
+  "policy": {"sandbox": "workspace-write", "inherit_auth_env": false},
+  "roles": {
+    "implementer": {"model": null, "reasoning_effort": "medium"},
+    "reviewer": {"model": null, "reasoning_effort": "high"}
+  },
+  "limits": {
+    "max_concurrency": 1,
+    "max_attempts": 4,
+    "run_timeout_seconds": 1800,
+    "worker_timeout_seconds": 600,
+    "max_total_tokens": 60000,
+    "estimated_tokens_per_attempt": 10000,
+    "max_output_bytes": 8388608,
+    "max_prompt_chars": 60000
+  },
+  "tasks": [
+    {
+      "id": "implement",
+      "role": "implementer",
+      "write": true,
+      "max_attempts": 2,
+      "prompt": "EDIT BEFORE LIVE RUN: replace this entire prompt with a concrete objective and acceptance criteria for your existing Python project. Replace the workflow name and final checks to match that project. Implement only the requested change, add or update its unittest regressions, and preserve unrelated work. Do not start nested Jarvis workflows. If this template text remains, report that the objective must be configured and do not change files.",
+      "checks": [
+        {"argv": ["python", "-m", "unittest", "discover", "-s", "tests", "-v"], "timeout_seconds": 300}
+      ]
+    },
+    {
+      "id": "review",
+      "depends_on": ["implement"],
+      "role": "reviewer",
+      "write": false,
+      "max_attempts": 1,
+      "prompt": "EDIT BEFORE LIVE RUN: repeat the concrete objective and acceptance criteria here. Review the implemented change and its tests in this checkout. Do not modify files or Git state. Describe concrete correctness concerns and missing coverage, or explain what you checked. This report is evidence for the operator; the coordinator independently executes the configured checks and does not treat prose as an executable pass/fail verdict."
+    }
+  ],
+  "repair": {"max_attempts": 0},
+  "checks": [
+    {"argv": ["python", "-m", "unittest", "discover", "-s", "tests", "-v"], "timeout_seconds": 300}
+  ]
+}
