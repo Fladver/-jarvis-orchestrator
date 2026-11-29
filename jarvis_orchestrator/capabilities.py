@@ -25,6 +25,17 @@ from .process import ProcessError, run_process
 _CATALOG_WARNING = "Codex model/list is a reported catalog and can be cached or bundled; model access and prices have not been verified."
 _CONFIG_WARNING = "This app-server catalog uses normal Codex user configuration. Jarvis workers ignore config.toml; a custom provider catalog may not match worker defaults."
 _CACHE_AGE = 24 * 3600
+_REFRESH_FAILURES = {
+    "launch_failed": "the metadata process could not be started or safely managed",
+    "timeout": "the metadata deadline elapsed",
+    "cancelled": "the operation was cancelled",
+    "output_limit": "the metadata output exceeded its limit",
+    "process_exit": "the metadata helper exited unsuccessfully",
+    "request_declined": "Codex declined metadata initialization",
+    "probe_failed": "the metadata server did not complete a valid exchange",
+    "invalid_response": "the metadata result was invalid",
+    "cache_write_failed": "the observation could not be saved",
+}
 
 
 def _digest(value):
@@ -106,8 +117,10 @@ def get_capabilities(state_dir, refresh=False, *, codex_command=None, home=None,
         result = previous or _unknown("Codex was not found; metadata remains unknown.")
         result["warnings"].append("Metadata refresh could not start: Codex is not on PATH.")
         result["refresh_succeeded"] = False
+        result["refresh_error"] = {"code": "codex_not_found"}
         return result
     arguments = [os.path.abspath(executable), *command[1:]]
+    failure = {"code": "launch_failed"}
     try:
         if os.name == "nt":
             from .windows_process import _resolve_argv
@@ -117,14 +130,29 @@ def get_capabilities(state_dir, refresh=False, *, codex_command=None, home=None,
             process = run_process([sys.executable, str(Path(__file__).with_name("_capability_probe.py"))],
                                   cwd=directory, env=environment, log_dir=Path(directory) / "probe",
                                   timeout=timeout + 2, cancel=cancel, stdin_text=request, max_output_bytes=MAX_BYTES)
+            # Only expose supervisor facts and allowlisted helper codes, never
+            # Codex stderr, response text, command arguments or account details.
+            failure.update(returncode=process.returncode, duration_seconds=round(process.duration, 3))
             if process.returncode or process.timed_out or process.cancelled or process.output_limit:
+                failure["code"] = ("cancelled" if process.cancelled else "timeout" if process.timed_out
+                                   else "output_limit" if process.output_limit else "process_exit")
+                if failure["code"] == "process_exit":
+                    try:
+                        diagnostic = json.loads(process.stdout_tail)
+                        code = diagnostic.get("error_code") if isinstance(diagnostic, dict) else None
+                        if code in {"timeout", "request_declined", "probe_failed"}:
+                            failure["code"] = code
+                    except (ValueError, TypeError, RecursionError):
+                        pass
                 raise ValueError("Metadata probe did not finish")
+            failure["code"] = "invalid_response"
             value = json.loads((Path(directory) / "probe" / "stdout.log").read_text(encoding="utf-8"))
             models = None if value["models"] is None else sanitize_models(value["models"])
             rates = sanitize_rate_limits(value["rate_limits"])
             warnings = value["warnings"] + [_CATALOG_WARNING, _CONFIG_WARNING]
             observed = time.time()
             data = {"models": models, "rate_limits": rates, "observed_at": observed, "warnings": warnings}
+            failure["code"] = "cache_write_failed"
             _json_write(cache, {"version": 1, "context": context, "digest": _digest(data), "data": data})
         return {**data, "cached": False, "stale": False, "source": "codex-app-server",
                 "access_verified": False, "prices_known": False, "refresh_succeeded": True,
@@ -132,5 +160,7 @@ def get_capabilities(state_dir, refresh=False, *, codex_command=None, home=None,
     except (OSError, ValueError, KeyError, TypeError, RecursionError, ProcessError):
         result = previous or _unknown("Codex metadata is currently unavailable.")
         result["refresh_succeeded"] = False
-        result["warnings"].append("Metadata refresh failed, was cancelled, or exceeded its budget. No model task or login was requested.")
+        result["refresh_error"] = failure
+        result["warnings"].append("Metadata refresh failed: " + _REFRESH_FAILURES[failure["code"]]
+                                  + ". No model task or login was requested.")
         return result

@@ -17,6 +17,12 @@ from jarvis_orchestrator.storage import Store
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# Native Windows CI can spend more than 20 seconds preparing managed Git
+# worktrees before this fixture's trivial worker runs. These are success-path
+# budgets; cancellation and deliberately short timeout assertions stay separate.
+SUCCESS_RUN_TIMEOUT_SECONDS = 90 if os.name == "nt" else 20
+SUCCESS_WORKER_TIMEOUT_SECONDS = 15 if os.name == "nt" else 5
+CLI_TIMEOUT_SECONDS = max(30, SUCCESS_RUN_TIMEOUT_SECONDS + 5)
 
 
 def workflow():
@@ -24,11 +30,12 @@ def workflow():
         "name": "cli-fixture",
         "backend": {"kind": "command"},
         "policy": {"sandbox": "workspace-write"},
-        "limits": {"run_timeout_seconds": 20, "worker_timeout_seconds": 5},
+        "limits": {"run_timeout_seconds": SUCCESS_RUN_TIMEOUT_SECONDS,
+                   "worker_timeout_seconds": SUCCESS_WORKER_TIMEOUT_SECONDS},
         "tasks": [{"id": "implement", "write": True,
                    "command": [sys.executable, "-c", "from pathlib import Path; Path('result.txt').write_text('verified\\n')"]}],
         "checks": [{"argv": [sys.executable, "-c", "from pathlib import Path; assert Path('result.txt').read_text() == 'verified\\n'"],
-                    "timeout_seconds": 5}],
+                    "timeout_seconds": SUCCESS_WORKER_TIMEOUT_SECONDS}],
     }
 
 
@@ -62,9 +69,13 @@ class InterfaceCase(unittest.TestCase):
         self.environment["JARVIS_STATE_DIR"] = str(self.state)
 
     def command(self, *arguments, env=None, input=None):
-        return subprocess.run([sys.executable, "-m", "jarvis_orchestrator", *map(str, arguments)],
-                              cwd=PROJECT_ROOT, env=env or self.environment, input=input,
-                              capture_output=True, text=True, timeout=30, check=False)
+        try:
+            return subprocess.run([sys.executable, "-m", "jarvis_orchestrator", *map(str, arguments)],
+                                  cwd=PROJECT_ROOT, env=env or self.environment, input=input,
+                                  capture_output=True, text=True, timeout=CLI_TIMEOUT_SECONDS, check=False)
+        except subprocess.TimeoutExpired as error:
+            self.fail(f"CLI {arguments!r} exceeded its {CLI_TIMEOUT_SECONDS}s outer budget; "
+                      f"stdout={error.stdout!r}; stderr={error.stderr!r}")
 
     def project(self):
         repo = self.root / "repo"
@@ -233,7 +244,8 @@ class CLIExecutionTests(InterfaceCase):
         still_cancelled = self.command("run", run_id)
         self.assertEqual(still_cancelled.returncode, 130)
         resumed = self.command("resume", run_id)
-        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(resumed.returncode, 0,
+                         f"Resume run budget: {SUCCESS_RUN_TIMEOUT_SECONDS}s; " + resumed.stdout + resumed.stderr)
         self.assertEqual(json.loads(resumed.stdout)["status"], "accepted")
 
 
@@ -375,9 +387,15 @@ class MCPExecutionTests(InterfaceCase):
                     child.kill()
                     child.wait(timeout=5)
         self.addCleanup(cleanup_child)
-        code = child.wait(timeout=25)
         launcher = store.run_dir(run_id) / "launcher.log"
-        self.assertEqual(code, 0, launcher.read_text())
+        wait_timeout = SUCCESS_RUN_TIMEOUT_SECONDS + 5
+        try:
+            code = child.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            self.fail(f"Background coordinator exceeded its {wait_timeout}s outer budget; "
+                      f"run={store.status(run_id)!r}; launcher={launcher.read_text(encoding='utf-8')!r}")
+        self.assertEqual(code, 0, f"Run budget: {SUCCESS_RUN_TIMEOUT_SECONDS}s; "
+                         + launcher.read_text(encoding="utf-8"))
         self.assertEqual(store.status(run_id)["status"], "accepted")
         self.assertFalse((repo / "result.txt").exists())
         if os.name == "posix":

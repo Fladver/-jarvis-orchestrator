@@ -20,14 +20,22 @@ from jarvis_orchestrator.engine import Engine
 from jarvis_orchestrator.models import normalize_definition
 from jarvis_orchestrator.process import process_start_token, stop_owned_process
 from jarvis_orchestrator.storage import Store
-from test_cli_mcp import InterfaceCase, PROJECT_ROOT, initialize, rpc, tool_value, workflow
+from test_cli_mcp import (InterfaceCase, PROJECT_ROOT, SUCCESS_RUN_TIMEOUT_SECONDS,
+                         initialize, rpc, tool_value, workflow)
+
+
+# Startup includes managed Git preparation, which exceeded the old 10s wait on
+# native Windows. Post-cancel shutdown still has its original, separate bound.
+WORKER_READY_TIMEOUT_SECONDS = 45 if os.name == "nt" else 10
+LONG_RUN_TIMEOUT_SECONDS = max(25, SUCCESS_RUN_TIMEOUT_SECONDS)
+RESUME_WAIT_TIMEOUT_SECONDS = LONG_RUN_TIMEOUT_SECONDS + 5 if os.name == "nt" else 10
 
 
 class InterfaceAuditTests(InterfaceCase):
     def long_workflow(self):
         marker = self.root / "worker-started.json"
         raw = workflow()
-        raw["limits"].update(worker_timeout_seconds=20, run_timeout_seconds=25)
+        raw["limits"].update(worker_timeout_seconds=20, run_timeout_seconds=LONG_RUN_TIMEOUT_SECONDS)
         ready, release = self.root / "descendant-ready", self.root / "release-worker"
         descendant = ("import signal,time; from pathlib import Path; "
                       "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
@@ -51,8 +59,8 @@ class InterfaceAuditTests(InterfaceCase):
             if attempt["pid"]:
                 stop_owned_process(attempt["pid"], attempt["process_start"])
 
-    def wait_worker(self, marker, process):
-        deadline = time.monotonic() + 10
+    def wait_worker(self, marker, process, *, store, run_id):
+        deadline = time.monotonic() + WORKER_READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if marker.exists():
                 try:
@@ -63,9 +71,12 @@ class InterfaceAuditTests(InterfaceCase):
                 self.addCleanup(stop_owned_process, pids[0], token)
                 return pids
             if process.poll() is not None:
-                self.fail(f"Coordinator exited before worker start: {process.returncode}")
+                break
             time.sleep(0.02)
-        self.fail("Worker did not start")
+        launcher = store.run_dir(run_id) / "launcher.log"
+        self.fail(f"Worker was not ready within its {WORKER_READY_TIMEOUT_SECONDS}s startup budget; "
+                  f"coordinator_returncode={process.returncode!r}; run={store.status(run_id)!r}; "
+                  f"launcher={launcher.read_text(encoding='utf-8') if launcher.exists() else '<not created>'}")
 
     def cleanup_coordinator(self, process):
         if process.poll() is None:
@@ -87,7 +98,7 @@ class InterfaceAuditTests(InterfaceCase):
             cwd=PROJECT_ROOT, env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         self.addCleanup(self.cleanup_coordinator, coordinator)
-        worker_pid, descendant_pid = self.wait_worker(marker, coordinator)
+        worker_pid, descendant_pid = self.wait_worker(marker, coordinator, store=store, run_id=run_id)
         coordinator.send_signal(signal.SIGTERM)
         output, errors = coordinator.communicate(timeout=10)
         self.assertEqual(coordinator.returncode, 130, output + errors)
@@ -115,7 +126,7 @@ class InterfaceAuditTests(InterfaceCase):
         # Also clean up the extra coordinators created by the unfixed code.
         for process in first._children[1:] + second._children:
             self.addCleanup(self.cleanup_coordinator, process)
-        self.wait_worker(marker, child)
+        self.wait_worker(marker, child, store=store, run_id=run_id)
         self.assertEqual(tool_value(initial)["status"], "launched")
         self.assertEqual(tool_value(duplicate)["status"], "already_running")
         self.assertEqual(tool_value(other_session)["status"], "already_running")
@@ -134,7 +145,14 @@ class InterfaceAuditTests(InterfaceCase):
         self.assertEqual(tool_value(resumed)["status"], "launched")
         resumed_child = second._children[-1]
         self.addCleanup(self.cleanup_coordinator, resumed_child)
-        self.assertEqual(resumed_child.wait(timeout=10), 0, (store.run_dir(run_id) / "launcher.log").read_text())
+        launcher = store.run_dir(run_id) / "launcher.log"
+        try:
+            code = resumed_child.wait(timeout=RESUME_WAIT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"Resumed coordinator exceeded its {RESUME_WAIT_TIMEOUT_SECONDS}s outer budget; "
+                      f"run={store.status(run_id)!r}; launcher={launcher.read_text(encoding='utf-8')!r}")
+        self.assertEqual(code, 0, f"Run budget: {LONG_RUN_TIMEOUT_SECONDS}s; "
+                         + launcher.read_text(encoding="utf-8"))
         self.assertEqual(store.status(run_id)["status"], "accepted")
         self.assertEqual(store.status(run_id)["attempt_count"], 2)
 
@@ -274,12 +292,13 @@ class InterfaceAuditTests(InterfaceCase):
         self.assertEqual(tool_value(launch)["status"], "launched")
         child = server._children[-1]
         self.addCleanup(self.cleanup_coordinator, child)
-        deadline = time.monotonic() + raw["limits"]["run_timeout_seconds"] + 5
+        poll_timeout = raw["limits"]["run_timeout_seconds"] + 5
+        deadline = time.monotonic() + poll_timeout
         # Deliberately do not poll/wait the Popen or send another MCP request:
         # reaping must still occur while the session is idle on stdin.
         while child.returncode is None and time.monotonic() < deadline:
             time.sleep(0.02)
-        diagnostic = {"run": store.status(run_id), "launcher_log":
+        diagnostic = {"poll_timeout_seconds": poll_timeout, "run": store.status(run_id), "launcher_log":
                       (store.run_dir(run_id) / "launcher.log").read_text(encoding="utf-8")}
         self.assertEqual(child.returncode, 0, diagnostic)
         if os.name == "nt":

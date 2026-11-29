@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from jarvis_orchestrator import capabilities
+from jarvis_orchestrator.process import ProcessResult
 
 
 FAKE_SERVER = r'''
@@ -147,6 +148,10 @@ class CapabilityTests(unittest.TestCase):
                 self.mode(mode)
                 result = self.get(True)
                 self.assertFalse(result["refresh_succeeded"])
+                self.assertEqual(result["refresh_error"]["code"], "probe_failed")
+                self.assertEqual(result["refresh_error"]["returncode"], 1)
+                self.assertGreaterEqual(result["refresh_error"]["duration_seconds"], 0)
+                self.assertNotIn("secret-token", json.dumps(result))
                 self.assertIsNone(result["models"])
                 self.assertFalse((self.state / "capabilities.json").exists())
 
@@ -157,6 +162,7 @@ class CapabilityTests(unittest.TestCase):
         result = self.get(True, timeout=0.25)
         self.assertLess(time.monotonic() - before, 5)
         self.assertFalse(result["refresh_succeeded"])
+        self.assertEqual(result["refresh_error"]["code"], "timeout")
         self.assertTrue(result["cached"])
         self.assertEqual(result["observed_at"], original["observed_at"])
 
@@ -171,7 +177,24 @@ class CapabilityTests(unittest.TestCase):
     def test_cancel_stops_probe_before_account_activity(self):
         result = self.get(True, cancel=lambda: True)
         self.assertFalse(result["refresh_succeeded"])
+        self.assertEqual(result["refresh_error"]["code"], "cancelled")
         self.assertFalse((self.home / "requests.jsonl").exists())
+
+    def test_failure_diagnostics_never_copy_untrusted_output(self):
+        for code in ("secret-token-should-not-leak", {"private": "secret-token-should-not-leak"}):
+            with self.subTest(code=code):
+                failed = ProcessResult(
+                    7, False, False, False,
+                    json.dumps({"error_code": code, "warnings": ["secret-token-should-not-leak"]}),
+                    "secret-token-should-not-leak", 1.25,
+                )
+                with patch.object(capabilities, "run_process", return_value=failed):
+                    result = self.get(True)
+                self.assertEqual(result["refresh_error"], {
+                    "code": "process_exit", "returncode": 7, "duration_seconds": 1.25,
+                })
+                self.assertNotIn("secret-token", json.dumps(result))
+                self.assertFalse((self.state / "capabilities.json").exists())
 
     def test_timeout_cleans_up_app_server_descendants(self):
         self.mode("orphan")
@@ -211,9 +234,16 @@ class CapabilityTests(unittest.TestCase):
         script.write_text("const r = require('child_process').spawnSync(" + json.dumps(sys.executable) + ", [" +
                           json.dumps(str(self.fake)) + ", ...process.argv.slice(2)], {stdio:'inherit', shell:false});\n"
                           "process.exit(r.status === null ? 1 : r.status);\n", encoding="utf-8")
-        result = self.get(True, codex_command=str(shim), timeout=5)
-        self.assertTrue(result["refresh_succeeded"], result)
+        # This tests npm shim resolution, not startup speed. Cold Node startup
+        # on the hosted Windows runner has consumed most of a five-second
+        # fixture budget; use the product's normal bounded metadata timeout.
+        result = self.get(True, codex_command=str(shim), timeout=20)
+        requests_path = self.home / "requests.jsonl"
+        methods = ([json.loads(line)["method"] for line in requests_path.read_text().splitlines()]
+                   if requests_path.exists() else [])
+        self.assertTrue(result["refresh_succeeded"], {"capabilities": result, "requested_methods": methods})
         self.assertEqual(len(result["models"]), 2)
+        self.assertEqual(methods, ["initialize", "initialized", "model/list", "model/list", "account/rateLimits/read"])
         self.assertFalse(marker.exists(), "The batch shim must never be interpreted by cmd.exe")
 
 

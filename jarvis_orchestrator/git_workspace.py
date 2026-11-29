@@ -30,6 +30,12 @@ _SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _RECORD_NAME = "ownership.json"
 _IDENTITY = ["-c", "user.name=Jarvis Orchestrator", "-c", "user.email=jarvis@localhost"]
 _WINDOWS = os.name == "nt"
+_METADATA_COMMANDS = frozenset({"rev-parse", "merge-base", "symbolic-ref", "ls-tree", "rev-list"})
+_INDEX_METADATA_ARGUMENTS = frozenset({
+    ("ls-files", "-v", "-z"),
+    ("ls-files", "--stage", "-z"),
+    ("ls-files", "--unmerged", "-z"),
+})
 
 
 def _environment(*, read_user_config: bool = False) -> dict[str, str]:
@@ -99,9 +105,16 @@ def _argv(cwd: str | Path, args: list[str]) -> list[str]:
     # Git's separate GIT_DIR length guard still requires a compact worktree
     # root; core.longpaths alone does not fix the old nested workspace layout.
     platform_options = ["-c", "core.longpaths=true"] if _WINDOWS else []
+    # These exact metadata inspections never convert working-tree contents.
+    # Avoid a second Git process for each ownership/HEAD/index query. Every
+    # conversion-capable or unknown command (including option-prefixed calls
+    # and config itself) still reads fresh settings: there is no config cache.
+    metadata_only = (bool(args) and args[0] in _METADATA_COMMANDS
+                     or tuple(args) in _INDEX_METADATA_ARGUMENTS)
+    line_endings = [] if metadata_only else _line_ending_options(cwd)
     return ["git", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}",
             "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
-            "-c", "tag.gpgSign=false", *platform_options, *_line_ending_options(cwd), *_IDENTITY, *args]
+            "-c", "tag.gpgSign=false", *platform_options, *line_endings, *_IDENTITY, *args]
 
 
 def _git(cwd: str | Path, args: list[str], *, check: bool = True,

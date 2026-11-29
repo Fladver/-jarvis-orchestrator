@@ -302,9 +302,12 @@ def main():
             raise ValueError("Metadata result exceeded its budget")
         print(payload)
         return 0
-    except (OSError, ValueError, KeyError, TypeError, TimeoutError, RecursionError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, TimeoutError, RecursionError, subprocess.SubprocessError) as error:
         # Never echo Codex error text, notifications, stderr or credentials.
+        error_code = ("timeout" if isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+                      else "request_declined" if isinstance(error, RPCFailure) else "probe_failed")
         print(json.dumps({"models": None, "rate_limits": None,
+                          "error_code": error_code,
                           "warnings": ["Codex metadata refresh failed or exceeded its limits. Run codex --version and retry the explicit refresh."]}))
         return 1
 

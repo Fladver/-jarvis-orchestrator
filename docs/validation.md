@@ -9,7 +9,7 @@
 ```text
 python -m unittest discover -s tests -v
 
-Ran 411 tests in 84.874s
+Ran 414 tests in 64.235s
 OK (skipped=40)
 ```
 
@@ -44,6 +44,7 @@ OK (skipped=40)
 | --- | --- |
 | Первый опубликованный [CI 46294652628](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46294652628), commit `e28039b6` | Linux Python 3.11/3.12/3.13 прошли установку, installed smoke, unittest и offline demo. Этот результат относится к указанному commit, не к последующим исправлениям. |
 | Второй [CI 46295765135](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46295765135), commit `c7dc7fb7` | Installed smoke прошёл на Linux, Windows и macOS. Linux matrix прошла полностью. Native Windows прошёл 26 специализированных process-тестов; общий набор обнаружил дополнительные ошибки CRLF/metadata/cleanup и fixtures. macOS обнаружил проверки неканонических путей и неподдерживаемого имени файла. Эти результаты относятся к указанному commit. |
+| Третий [CI 46297840673, attempt 1](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46297840673/attempts/1), commit `2eebaef5` | Linux Python 3.11/3.12/3.13: 411 tests, OK, 39 skips. macOS: 411 tests, 324.525s, OK, 55 skips. Windows: 411 tests, 1065.718s, 8 failures, 46 skips; все Git и 27 native process-регрессий прошли. Семь failures связаны с короткими fixture deadlines/readiness, один — с 5s npm-probe budget. Убраны повторные Git config queries для metadata; увеличены только Windows success-fixture budgets, сохранены короткие специальные timeout tests. |
 | Финальная матрица release-кандидата | **Ожидается** повторный CI на окончательном commit. До него native compatibility не заявляется подтверждённой. |
 
 Окончательный release gate требует успешных Linux и native jobs. Release workflow не должен выпускать новую версию по одному только локальному результату. Актуальные отдельные запуски доступны в [GitHub Actions](https://github.com/Fladver/-jarvis-orchestrator/actions).

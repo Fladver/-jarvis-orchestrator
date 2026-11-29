@@ -24,6 +24,12 @@ from jarvis_orchestrator.storage import Store
 from test_cli_mcp import initialize, rpc, tool_value
 
 
+# The two-worker product path includes multiple managed Git checkouts. Native
+# Windows CI needs room for setup before checking actual worker/check behavior.
+PRODUCT_RUN_TIMEOUT_SECONDS = 90 if os.name == 'nt' else 15
+PRODUCT_WORKER_TIMEOUT_SECONDS = 15 if os.name == 'nt' else 5
+
+
 _FAKE_CODEX = '''import json, os, subprocess, sys
 from pathlib import Path
 prompt = sys.stdin.read()
@@ -94,7 +100,8 @@ class ProductMCPInterfaceTests(unittest.TestCase):
         self.service = ProjectService(self.store)
         self.profile = self.service.enroll(
             self.repo, backend={'kind': 'codex', 'argv': [sys.executable, str(self.worker), str(self.invocations), self.base]},
-            limits={'run_timeout_seconds': 15, 'worker_timeout_seconds': 5})
+            limits={'run_timeout_seconds': PRODUCT_RUN_TIMEOUT_SECONDS,
+                    'worker_timeout_seconds': PRODUCT_WORKER_TIMEOUT_SECONDS})
         self.server = self.new_server()
         self.coordinators = []
         self.addCleanup(self.cleanup_coordinators)
@@ -168,15 +175,18 @@ class ProductMCPInterfaceTests(unittest.TestCase):
         self.assertIn(repeated['status'], {'already_running', 'accepted'})
         self.assertEqual(len(self.store.list_runs()), 1)
 
-        deadline = time.monotonic() + 20
+        poll_timeout = PRODUCT_RUN_TIMEOUT_SECONDS + 5
+        deadline = time.monotonic() + poll_timeout
+        launcher_log = self.store.run_dir(run_id) / 'launcher.log'
         while True:
             status = self.call('status', {'run_id': run_id})
             if status['status'] not in {'queued', 'running'}:
                 break
             if time.monotonic() >= deadline:
-                self.fail('Background product run exceeded its 20 second polling budget: ' + json.dumps(status))
+                self.fail(f'Background product run exceeded its {poll_timeout}s outer polling budget '
+                          f'(run budget {PRODUCT_RUN_TIMEOUT_SECONDS}s): {json.dumps(status)}; '
+                          f'launcher={launcher_log.read_text(encoding="utf-8")!r}')
             time.sleep(0.05)
-        launcher_log = self.store.run_dir(run_id) / 'launcher.log'
         self.assertEqual(status['status'], 'accepted', json.dumps(status) + launcher_log.read_text(encoding='utf-8'))
         self.assertTrue(status['final_head'])
         self.assertGreaterEqual(len(status['checks']), 3)

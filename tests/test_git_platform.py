@@ -86,6 +86,36 @@ class GitLineEndingTests(unittest.TestCase):
             self.assertEqual(workspace._text(self.repo, ["config", "--get", "core.autocrlf"]), "true")
             workspace.assert_clean(self.repo)
 
+    def test_metadata_inspection_avoids_conversion_probe_but_cleanliness_still_reads_it(self):
+        self.config.write_text("[core]\n autocrlf = true\n", encoding="utf-8")
+        self.initialize()
+        with patch.object(workspace, "_line_ending_options", wraps=workspace._line_ending_options) as read:
+            info = workspace.inspect_repository(self.repo, clean=False)
+            self.assertEqual(info["head"], self.git("rev-parse", "HEAD").decode().strip())
+            for args in (["ls-files", "-v", "-z"], ["ls-files", "--stage", "-z"],
+                         ["ls-files", "--unmerged", "-z"], ["symbolic-ref", "HEAD"],
+                         ["merge-base", info["head"], info["head"]], ["ls-tree", "HEAD"],
+                         ["rev-list", "--count", "HEAD"]):
+                workspace._git(self.repo, args)
+            read.assert_not_called()
+            workspace.assert_clean(self.repo)
+            self.assertGreater(read.call_count, 0)
+
+    def test_conversion_and_unknown_argument_forms_read_changed_settings_without_cache(self):
+        self.config.write_text("[core]\n autocrlf = true\n", encoding="utf-8")
+        self.initialize()
+        with patch.object(workspace, "_line_ending_options", wraps=workspace._line_ending_options) as read:
+            # cat-file --filters is deliberately outside the metadata list:
+            # unlike a plain object lookup, this command does EOL conversion.
+            command = ["cat-file", "--filters", "HEAD:source.txt"]
+            self.assertEqual(workspace._git(self.repo, command).stdout, b"unchanged\r\n")
+            self.config.write_text("[core]\n autocrlf = false\n", encoding="utf-8")
+            self.assertEqual(workspace._git(self.repo, command).stdout, b"unchanged\n")
+            self.assertEqual(workspace._text(self.repo, ["config", "--get", "core.autocrlf"]), "false")
+            workspace._git(self.repo, ["-c", "core.quotePath=false", "rev-parse", "HEAD"])
+            workspace._git(self.repo, ["ls-files", "--eol"])
+            self.assertEqual(read.call_count, 5)
+
     def test_line_ending_values_are_strict_scalars(self):
         self.git("init", "--quiet")
         for setting, value in (("autocrlf", "not-a-boolean"), ("eol", "lf --exec=anything")):

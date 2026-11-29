@@ -8,6 +8,7 @@ test_cancel_stops_probe_before_account_activity (test_capabilities.CapabilityTes
 test_default_unknown_is_read_only_without_process_or_auth (test_capabilities.CapabilityTests.test_default_unknown_is_read_only_without_process_or_auth) ... ok
 test_different_home_and_modified_cache_are_not_trusted (test_capabilities.CapabilityTests.test_different_home_and_modified_cache_are_not_trusted) ... ok
 test_failed_refresh_keeps_previous_observation_timestamp (test_capabilities.CapabilityTests.test_failed_refresh_keeps_previous_observation_timestamp) ... ok
+test_failure_diagnostics_never_copy_untrusted_output (test_capabilities.CapabilityTests.test_failure_diagnostics_never_copy_untrusted_output) ... ok
 test_optional_rate_limit_failure_does_not_hide_reported_models (test_capabilities.CapabilityTests.test_optional_rate_limit_failure_does_not_hide_reported_models) ... ok
 test_output_flood_is_bounded (test_capabilities.CapabilityTests.test_output_flood_is_bounded) ... ok
 test_refresh_handshake_pagination_quota_and_private_cache (test_capabilities.CapabilityTests.test_refresh_handshake_pagination_quota_and_private_cache) ... ok
@@ -108,9 +109,11 @@ test_snapshot_repeat_accepts_identical_patch_but_preserves_tampered_evidence (te
 test_snapshot_roundtrip_preserves_non_utf8_filename_when_supported (test_git_audit.GitAuditTests.test_snapshot_roundtrip_preserves_non_utf8_filename_when_supported) ... ok
 test_snapshot_roundtrip_preserves_unusual_names_symlinks_and_executable_mode (test_git_audit.GitAuditTests.test_snapshot_roundtrip_preserves_unusual_names_symlinks_and_executable_mode) ... ok
 test_submodule_diff_configuration_cannot_omit_a_gitlink_change (test_git_audit.GitAuditTests.test_submodule_diff_configuration_cannot_omit_a_gitlink_change) ... ok
+test_conversion_and_unknown_argument_forms_read_changed_settings_without_cache (test_git_platform.GitLineEndingTests.test_conversion_and_unknown_argument_forms_read_changed_settings_without_cache) ... ok
 test_inherited_config_injection_does_not_override_user_line_endings (test_git_platform.GitLineEndingTests.test_inherited_config_injection_does_not_override_user_line_endings) ... ok
 test_line_ending_values_are_strict_scalars (test_git_platform.GitLineEndingTests.test_line_ending_values_are_strict_scalars) ... ok
 test_local_override_wins_and_unrelated_global_config_stays_disabled (test_git_platform.GitLineEndingTests.test_local_override_wins_and_unrelated_global_config_stays_disabled) ... ok
+test_metadata_inspection_avoids_conversion_probe_but_cleanliness_still_reads_it (test_git_platform.GitLineEndingTests.test_metadata_inspection_avoids_conversion_probe_but_cleanliness_still_reads_it) ... ok
 test_user_autocrlf_preserves_clean_source_and_workspace_conversion (test_git_platform.GitLineEndingTests.test_user_autocrlf_preserves_clean_source_and_workspace_conversion) ... ok
 test_windows_descriptor_change_time_may_differ_from_path_creation_time (test_git_platform.PatchMetadataTests.test_windows_descriptor_change_time_may_differ_from_path_creation_time) ... ok
 test_concurrent_integrations_serialize_without_overwriting (test_git_workspace.WorkspaceTests.test_concurrent_integrations_serialize_without_overwriting) ... ok
@@ -140,16 +143,16 @@ test_edited_owned_launcher_blocks_update_without_changes (test_installers.Instal
 test_failed_package_install_keeps_previous_command_and_receipt (test_installers.InstallerTests.test_failed_package_install_keeps_previous_command_and_receipt) ... Installing Jarvis…
 ok
 test_offline_install_update_launchers_and_preserved_history (test_installers.InstallerTests.test_offline_install_update_launchers_and_preserved_history) ... Installing Jarvis…
-Processing /tmp/jarvis-install-test-l2que9r4/jarvis_orchestrator-1.0.0-py3-none-any.whl
+Processing /tmp/jarvis-install-test-touxb8t9/jarvis_orchestrator-1.0.0-py3-none-any.whl
 Installing collected packages: jarvis-orchestrator
 Successfully installed jarvis-orchestrator-1.0.0
 Installing Jarvis…
-Processing /tmp/jarvis-install-test-l2que9r4/jarvis_orchestrator-1.0.1-py3-none-any.whl
+Processing /tmp/jarvis-install-test-touxb8t9/jarvis_orchestrator-1.0.1-py3-none-any.whl
 Installing collected packages: jarvis-orchestrator
 Successfully installed jarvis-orchestrator-1.0.1
 ok
 test_partially_failed_setup_retains_potentially_registered_runtime (test_installers.InstallerTests.test_partially_failed_setup_retains_potentially_registered_runtime) ... Installing Jarvis…
-Setup may already reference the runtime at /tmp/jarvis-install-test-8sg358k4/home with spaces/Applications/Jarvis/versions/9fbe06d01031-84240df2; it was preserved. Rerun the installer to finish setup.
+Setup may already reference the runtime at /tmp/jarvis-install-test-yf8u2c60/home with spaces/Applications/Jarvis/versions/9fbe06d01031-ecd5380c; it was preserved. Rerun the installer to finish setup.
 ok
 test_powershell_bootstrap_local_source_arguments (test_installers.InstallerTests.test_powershell_bootstrap_local_source_arguments) ... skipped 'PowerShell is exercised by Windows CI'
 test_shell_bootstrap_preserves_space_and_metacharacter_arguments (test_installers.InstallerTests.test_shell_bootstrap_preserves_space_and_metacharacter_arguments) ... ok
@@ -422,6 +425,6 @@ test_unread_large_stdin_is_still_cancelled (test_windows_process.WindowsProcessT
 test_wrong_creation_receipt_and_bare_pid_identity_never_kill (test_windows_process.WindowsProcessTests.test_wrong_creation_receipt_and_bare_pid_identity_never_kill) ... skipped 'Requires actual Windows Job Objects and native pipe handles'
 
 ----------------------------------------------------------------------
-Ran 411 tests in 84.874s
+Ran 414 tests in 64.235s
 
 OK (skipped=40)
