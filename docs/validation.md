@@ -45,7 +45,17 @@ OK (skipped=40)
 | Первый опубликованный [CI 46294652628](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46294652628), commit `e28039b6` | Linux Python 3.11/3.12/3.13 прошли установку, installed smoke, unittest и offline demo. Этот результат относится к указанному commit, не к последующим исправлениям. |
 | Второй [CI 46295765135](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46295765135), commit `c7dc7fb7` | Installed smoke прошёл на Linux, Windows и macOS. Linux matrix прошла полностью. Native Windows прошёл 26 специализированных process-тестов; общий набор обнаружил дополнительные ошибки CRLF/metadata/cleanup и fixtures. macOS обнаружил проверки неканонических путей и неподдерживаемого имени файла. Эти результаты относятся к указанному commit. |
 | Третий [CI 46297840673, attempt 1](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46297840673/attempts/1), commit `2eebaef5` | Linux Python 3.11/3.12/3.13: 411 tests, OK, 39 skips. macOS: 411 tests, 324.525s, OK, 55 skips. Windows: 411 tests, 1065.718s, 8 failures, 46 skips; все Git и 27 native process-регрессий прошли. Семь failures связаны с короткими fixture deadlines/readiness, один — с 5s npm-probe budget. Убраны повторные Git config queries для metadata; увеличены только Windows success-fixture budgets, сохранены короткие специальные timeout tests. |
-| Финальная матрица release-кандидата | **Ожидается** повторный CI на окончательном commit. До него native compatibility не заявляется подтверждённой. |
+| Финальная матрица release-кандидата | [CI 46300626643](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46300626643), commit `59265226eaf5953f2b2ca14e88e2e6ac3404b0b0`: **успешно завершены все пять jobs**. Installed smoke прошёл на всех ОС; подробности ниже. После этой проверки обновлён только настоящий отчёт, без изменений runtime и тестов. |
+
+| Среда финального CI | Набор | Пропуски | Время unittest | Итог |
+| --- | ---: | ---: | ---: | --- |
+| Linux, Python 3.11 | 414 | 39 | 66.585s | OK |
+| Linux, Python 3.12 | 414 | 39 | 71.467s | OK |
+| Linux, Python 3.13 | 414 | 39 | 72.526s | OK |
+| Windows, Python 3.12 | 414 | 46 | 589.914s | OK |
+| macOS, Python 3.12 | 414 | 55 | 222.032s | OK |
+
+Пропуски относятся к чужим platform-specific API и поддерживаемым файловой системой возможностям. Все **27 Windows process-тестов**, native PowerShell installer fixtures и предназначенные macOS native проверки исполнились на своих runner. Два исходных low-level и product installed-smoke сценария вернули `accepted` на каждой ОС. Поддержка macOS остаётся **experimental** после успешного CI; эти результаты не расширяют перечисленные ниже границы.
 
 Окончательный release gate требует успешных Linux и native jobs. Release workflow не должен выпускать новую версию по одному только локальному результату. Актуальные отдельные запуски доступны в [GitHub Actions](https://github.com/Fladver/-jarvis-orchestrator/actions).
 
