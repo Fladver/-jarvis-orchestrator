@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jarvis-orchestrator"
-version = "0.1.0"
+version = "0.1.1"
 description = "Durable Codex CLI workflows with preserved Git worktrees and independent verification"
 readme = "README.md"
 requires-python = ">=3.11"
