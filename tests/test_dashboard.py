@@ -47,6 +47,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_private_data_needs_token_and_matching_origin_and_host(self):
         self.assertEqual(self.request('/api/runs', auth=False)[0], 401)
+        self.assertEqual(self.request('/api/runs', headers={'Authorization':'Bearer café'})[0], 401)
         self.assertEqual(self.request('/api/runs', headers={'Host':'attacker.invalid'})[0], 403)
         self.assertEqual(self.request('/api/runs', headers={'Origin':'https://attacker.invalid'})[0], 403)
         status, _, body = self.request('/api/runs')

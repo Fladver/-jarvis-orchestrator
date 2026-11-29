@@ -115,6 +115,9 @@ def _group_has_live_members(pgid: int) -> bool:
 
 
 def _signal_group(pgid: int, sig: int) -> None:
+    if sys.platform == "darwin":
+        from .macos_process import signal_group
+        return signal_group(pgid, sig)
     try:
         os.killpg(pgid, sig)
     except ProcessLookupError:

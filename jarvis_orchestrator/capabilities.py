@@ -108,8 +108,11 @@ def get_capabilities(state_dir, refresh=False, *, codex_command=None, home=None,
         result["refresh_succeeded"] = False
         return result
     arguments = [os.path.abspath(executable), *command[1:]]
-    request = json.dumps({"command": arguments, "timeout": timeout, "version": __version__})
     try:
+        if os.name == "nt":
+            from .windows_process import _resolve_argv
+            arguments = _resolve_argv(arguments, environment, environment.get("HOME") or Path.home())
+        request = json.dumps({"command": arguments, "timeout": timeout, "version": __version__})
         with tempfile.TemporaryDirectory(prefix="jarvis-capabilities-") as directory:
             process = run_process([sys.executable, str(Path(__file__).with_name("_capability_probe.py"))],
                                   cwd=directory, env=environment, log_dir=Path(directory) / "probe",

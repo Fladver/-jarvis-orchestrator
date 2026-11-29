@@ -103,6 +103,24 @@ def group_has_live_members(pgid: int) -> bool:
     return uncertain and _group_exists(pgid)
 
 
+def signal_group(pgid: int, sig: int) -> None:
+    """Signal an already-owned group without treating its zombies as denial.
+
+    Darwin's killpg1 excludes SZOMB members before checking whether any target
+    was signalable. A group containing only our unreaped leader can therefore
+    return EPERM, even though no live process remains to stop. Keep that leader
+    pinned, and accept this case only after a complete group inspection; an
+    unreadable or live member must still propagate the permission failure.
+    """
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if group_has_live_members(pgid):
+            raise
+
+
 def exit_status_without_reaping(proc) -> int | None:
     psutil = _psutil()
     from .process import ProcessError

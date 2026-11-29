@@ -60,6 +60,7 @@ jobs:
       - name: Run installed package outside source imports
         run: python -I tests/installed_smoke.py
       - name: Run native and portable regression tests
+        if: ${{ !cancelled() }}
         run: python -m unittest discover -s tests -v
 
   release:

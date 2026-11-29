@@ -104,6 +104,64 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(current_head(self.repo), self.base)
         assert_clean(self.repo)
 
+    def test_windows_compact_layout_preserves_full_long_identities_and_integration(self):
+        from jarvis_orchestrator import git_workspace as module
+        run_id, task_id, attempt_id = "r" * 128, "t" * 128, "a" * 128
+        config_before = (self.repo / ".git" / "config").read_bytes()
+        with patch.object(module, "_WINDOWS", True):
+            primary = Path(create_integration(self.info, self.state, run_id, self.base)["path"])
+            task = Path(create_task_workspace(self.info, self.state, run_id, task_id,
+                                              attempt_id, self.base)["path"])
+            other = Path(create_task_workspace(self.info, self.state, run_id, task_id,
+                                               attempt_id, self.base)["path"])
+            self.assertEqual(len({primary, task, other}), 3)
+            for path in (primary, task, other):
+                relative = path.relative_to(self.state)
+                self.assertEqual(len(relative.parts), 3)
+                self.assertEqual(relative.parts[0], "workspaces")
+                self.assertRegex(relative.parts[1], r"^[0-9a-f]{32}$")
+                self.assertEqual(relative.parts[2], "checkout")
+                self.assertLess(len(str(path)), len(str(self.state)) + 60)
+            record = validate_workspace(task, run_id=run_id, kind="task",
+                                        base_sha=self.base, attempt_id=attempt_id)
+            self.assertEqual(record["task_id"], task_id)
+            self.assertEqual(record["identity"], self.info["identity"])
+            self.assertEqual(record["common_dir"], self.info["common_dir"])
+            (task / "new.txt").write_text("full identity, compact path")
+            snapshot = self.snapshot(task)
+            integrated = integrate_commit(primary, snapshot["commit"], self.base)
+            self.assertEqual(integration_result(primary, snapshot["commit"],
+                                                expected_previous=self.base,
+                                                base_sha=self.base), integrated)
+            self.assertEqual((primary / "new.txt").read_text(), "full identity, compact path")
+            self.assertFalse((other / "new.txt").exists())
+            self.assertEqual(current_head(self.repo), self.base)
+            self.assertEqual(module._text(self.repo, ["config", "--get", "core.longpaths"]), "true")
+        self.assertEqual((self.repo / ".git" / "config").read_bytes(), config_before)
+
+    def test_windows_layout_change_recovers_existing_full_identity_receipts(self):
+        from jarvis_orchestrator import git_workspace as module
+        # Keep this deliberately old-format root short enough for native Git
+        # for Windows; the regression is recovery, not creation of an invalid
+        # legacy path beyond Git's own GIT_DIR limit.
+        with tempfile.TemporaryDirectory(prefix="j-") as directory:
+            state = Path(directory) / "s"
+            with patch.object(module, "_WINDOWS", False):
+                legacy = Path(create_task_workspace(self.info, state, "r", "t", "a", self.base)["path"])
+            self.assertIn(self.info["identity"], legacy.parts)
+            (legacy / "recovered.txt").write_text("preserved legacy result")
+            with patch.object(module, "_WINDOWS", True):
+                record = validate_workspace(legacy, run_id="r", kind="task",
+                                            base_sha=self.base, attempt_id="a")
+                self.assertEqual(record["path"], str(legacy))
+                snapshot = self.snapshot(legacy)
+                primary = Path(create_integration(self.info, state, "r", self.base)["path"])
+                self.assertNotIn(self.info["identity"], primary.parts)
+                integrate_commit(primary, snapshot["commit"], self.base)
+                self.assertTrue(integration_contains(primary, snapshot["commit"], base_sha=self.base))
+                self.assertEqual((primary / "recovered.txt").read_text(), "preserved legacy result")
+                self.assertEqual((legacy / "recovered.txt").read_text(), "preserved legacy result")
+
     def test_snapshot_preserves_staged_unstaged_binary_new_and_deleted(self):
         task = self.task()
         (task / "tracked.txt").write_text("staged change\n")

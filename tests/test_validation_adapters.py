@@ -60,8 +60,33 @@ class ReportTests(unittest.TestCase):
 
     def test_nunit_pass_and_legacy_report(self):
         self.assertEqual(self.parse(NUNIT_PASS, validation.parse_nunit_report)['passed'], 1)
-        legacy = '<test-results total="2" errors="0" failures="0" not-run="1" inconclusive="0" ignored="0" />'
+        legacy = '<test-results total="1" errors="0" failures="0" not-run="1" inconclusive="0" ignored="1" skipped="0" invalid="0" />'
         self.assertEqual(self.parse(legacy, validation.parse_nunit_report), {'total': 2, 'passed': 1, 'failed': 0, 'skipped': 1})
+
+    def test_nunit2_not_run_aggregate_is_not_counted_again_as_ignored(self):
+        # NUnit 2's official XML sample uses total for executed cases and a
+        # separate not-run aggregate. Ignored cases may have success=False.
+        legacy = '<test-results total="2" errors="0" failures="0" inconclusive="0" not-run="4" ignored="3" skipped="1" invalid="0">'
+        legacy += '<test-case result="Success" success="True" executed="True" />' * 2
+        legacy += '<test-case result="Ignored" success="False" executed="False" />' * 3
+        legacy += '<test-case result="Skipped" executed="False" /></test-results>'
+        self.assertEqual(self.parse(legacy, validation.parse_nunit_report), {'total': 6, 'passed': 2, 'failed': 0, 'skipped': 4})
+
+    def test_nunit2_invalid_and_not_runnable_cases_fail_with_zero_error_counter(self):
+        documents = [
+            '<test-results total="1" errors="0" failures="0" not-run="1" invalid="1" />',
+            '<test-results total="1" errors="0" failures="0" not-run="1"><test-case executed="False" result="NotRunnable" /></test-results>',
+            '<test-results total="1" errors="0" failures="0" not-run="1"><test-suite executed="False" result="NotRunnable" /></test-results>',
+        ]
+        for document in documents:
+            with self.subTest(document=document), self.assertRaises(validation.CheckError):
+                self.parse(document, validation.parse_nunit_report)
+
+    def test_nunit2_all_skipped_and_inconsistent_aggregate_are_rejected(self):
+        for document in ('<test-results total="0" errors="0" failures="0" not-run="2" ignored="2" />',
+                         '<test-results total="1" errors="0" failures="0" not-run="1" ignored="2" />'):
+            with self.subTest(document=document), self.assertRaises(validation.CheckError):
+                self.parse(document, validation.parse_nunit_report)
 
     def test_unity_failure_empty_skip_and_leaf_failures_are_not_accepted(self):
         for text in (NUNIT_FAIL, '<test-run total="0" passed="0" />',

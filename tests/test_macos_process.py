@@ -1,7 +1,9 @@
 """Fail-closed Darwin inspection tests plus native experimental macOS checks."""
+import errno
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -111,6 +113,38 @@ class MacOSInspectionTests(unittest.TestCase):
              patch.object(macos.os, "getpgid", return_value=4321, create=True):
             self.assertFalse(macos.group_has_live_members(4321))
 
+    def test_permission_error_for_zombie_only_group_does_not_require_reaping(self):
+        self.api.Process.return_value = inspected(status="zombie")
+        with patch.object(macos.os, "killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted"), create=True), \
+             patch.object(macos.os, "getpgid", return_value=4321, create=True):
+            macos.signal_group(4321, signal.SIGTERM)
+        self.api.pids.assert_called_once_with()
+
+    def test_permission_error_for_live_group_is_not_suppressed(self):
+        with patch.object(macos.os, "killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted"), create=True), \
+             patch.object(macos.os, "getpgid", return_value=4321, create=True):
+            with self.assertRaises(PermissionError):
+                macos.signal_group(4321, signal.SIGTERM)
+
+    def test_permission_error_for_unreadable_group_is_not_suppressed(self):
+        self.api.Process.side_effect = self.api.AccessDenied()
+        with patch.object(macos.os, "killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted"), create=True), \
+             patch.object(macos.os, "getpgid", return_value=4321, create=True):
+            with self.assertRaises(PermissionError):
+                macos.signal_group(4321, signal.SIGTERM)
+
+    def test_failed_enumeration_cannot_suppress_permission_error(self):
+        self.api.pids.side_effect = self.api.AccessDenied()
+        with patch.object(macos.os, "killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted"), create=True):
+            with self.assertRaises(PermissionError):
+                macos.signal_group(4321, signal.SIGTERM)
+
+    def test_other_signal_errors_are_not_suppressed(self):
+        with patch.object(macos.os, "killpg", side_effect=OSError(errno.EINVAL, "Invalid argument"), create=True):
+            with self.assertRaisesRegex(OSError, "Invalid argument"):
+                macos.signal_group(4321, signal.SIGTERM)
+        self.api.pids.assert_not_called()
+
     def test_observing_zombie_does_not_reap_it(self):
         self.api.Process.return_value = inspected(status="zombie")
         child = self.child()
@@ -192,6 +226,40 @@ class NativeMacOSProcessTests(unittest.TestCase):
                              on_json_event=events.append, strict_json=True)
         self.assertEqual(result.returncode, 7)
         self.assertEqual(events, [{"usage": {"total_tokens": 11}}])
+
+    def test_cleanup_of_zombie_only_group_keeps_leader_pinned_until_wait(self):
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.buffer.read(1)"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            token = macos.process_start_token(child.pid)
+            self.assertIsNotNone(token)
+            child._jarvis_start_token = token
+            child.stdin.close()
+            deadline = time.monotonic() + 5
+            while macos.exit_status_without_reaping(child) is None:
+                if time.monotonic() >= deadline:
+                    self.fail("Child did not reach zombie state")
+                time.sleep(0.01)
+            self.assertIsNone(child.returncode)
+            self.assertEqual(macos.process_start_token(child.pid), token)
+            # Darwin may reject killpg with EPERM when the only member is
+            # this zombie. Cleanup must inspect it, not reap it to avoid EPERM.
+            self.assertTrue(process._finish_managed_group(child.pid))
+            self.assertIsNone(child.returncode)
+            self.assertEqual(macos.process_start_token(child.pid), token)
+            self.assertEqual(child.wait(timeout=5), 0)
+        finally:
+            if child.returncode is None:
+                try:
+                    child.kill()
+                except ProcessLookupError:
+                    pass
+                child.wait(timeout=5)
+            if child.stdin is not None:
+                child.stdin.close()
 
     def test_spawn_callback_failure_does_not_release_target(self):
         marker = self.root / "unexpected"

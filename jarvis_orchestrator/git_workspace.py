@@ -29,6 +29,7 @@ _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _RECORD_NAME = "ownership.json"
 _IDENTITY = ["-c", "user.name=Jarvis Orchestrator", "-c", "user.email=jarvis@localhost"]
+_WINDOWS = os.name == "nt"
 
 
 def _environment() -> dict[str, str]:
@@ -41,9 +42,14 @@ def _environment() -> dict[str, str]:
 
 
 def _argv(cwd: str | Path, args: list[str]) -> list[str]:
+    # Enable Git for Windows' long *file* paths for this command and its Git
+    # children without modifying the user's local or global configuration.
+    # Git's separate GIT_DIR length guard still requires a compact worktree
+    # root; core.longpaths alone does not fix the old nested workspace layout.
+    platform_options = ["-c", "core.longpaths=true"] if _WINDOWS else []
     return ["git", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}",
             "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
-            "-c", "tag.gpgSign=false", *_IDENTITY, *args]
+            "-c", "tag.gpgSign=false", *platform_options, *_IDENTITY, *args]
 
 
 def _git(cwd: str | Path, args: list[str], *, check: bool = True,
@@ -238,7 +244,15 @@ def _create(repo: str | Path | Mapping[str, Any], state_dir: str | Path,
             raise GitError("State directory must be outside the source checkout and Git directory.")
     token = uuid.uuid4().hex
     label = f"{kind}-{token}" if task_id is None else f"task-{task_id}-{token}"
-    parent = state / "workspaces" / info["identity"] / f"run-{run_id}" / label
+    # Git for Windows rejects an explicit GIT_DIR over PATH_MAX - 40 even
+    # when core.longpaths is enabled. The former full identity/run/task nesting
+    # exceeded that limit under an ordinary user profile. A full fresh UUID
+    # reserves each Windows directory; ownership still uses the full durable
+    # repository/run/task/attempt identities below, never a shortened hash.
+    # Persisted paths are validated by their adjacent receipt, so older layouts
+    # remain recoverable and are neither moved nor reused.
+    parent = (state / "workspaces" / token if _WINDOWS else
+              state / "workspaces" / info["identity"] / f"run-{run_id}" / label)
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
     except OSError as exc:

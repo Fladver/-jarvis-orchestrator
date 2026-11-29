@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -268,6 +269,27 @@ class IntegrationTests(unittest.TestCase):
         with integration._installation_lock(self.receipt):
             with self.assertRaisesRegex(integration.IntegrationError, "Another Jarvis setup"):
                 self.connect()
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows npm shim regression")
+    def test_windows_npm_codex_shim_uses_node_and_preserves_literal_mcp_arguments(self):
+        if shutil.which("node.exe") is None:
+            self.skipTest("Node is required for the real npm-wrapper fixture")
+        npm = self.root / "npm install & spaces"
+        npm.mkdir()
+        shim = npm / "codex.cmd"
+        marker = self.root / "batch-was-run"
+        shim.write_text(f'@echo off\r\necho forbidden > "{marker}"\r\nexit /b 88\r\n')
+        script = npm / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+        script.parent.mkdir(parents=True)
+        script.write_text("const r = require('child_process').spawnSync(" + json.dumps(sys.executable) + ", [" +
+                          json.dumps(str(self.fake)) + ", ...process.argv.slice(2)], {stdio:'inherit', shell:false});\n"
+                          "process.exit(r.status === null ? 1 : r.status);\n", encoding="utf-8")
+        self.state = self.root / "saved runs & %PATH%"
+        result = self.connect(codex_command=str(shim))
+        self.assertTrue(result["connected"], result)
+        self.assertFalse(marker.exists(), "The batch shim must never be interpreted by cmd.exe")
+        self.assertEqual(self.servers()["jarvis"]["transport"]["args"],
+                         ["-m", "jarvis_orchestrator", "--state-dir", str(self.state), "mcp"])
 
 
 if __name__ == "__main__":

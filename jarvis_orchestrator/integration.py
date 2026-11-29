@@ -144,10 +144,18 @@ def _command(codex_command: str | Iterable[str] | None) -> list[str]:
 def _run(command: list[str], home: Path, codex_home: Path, *arguments: str) -> tuple[int, str, str]:
     """Bound both pipes and runtime; no shell and no persistent command logs."""
     environment = dict(os.environ, HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(codex_home))
+    argv = [*command, *arguments]
+    if os.name == "nt":
+        from .process import ProcessError
+        from .windows_process import _resolve_argv
+        try:
+            argv = _resolve_argv(argv, environment, home)
+        except (OSError, ProcessError) as error:
+            raise IntegrationError(str(error)) from error
     output = [bytearray(), bytearray()]
     excessive = threading.Event()
     try:
-        child = subprocess.Popen([*command, *arguments], cwd=home, env=environment,
+        child = subprocess.Popen(argv, cwd=home, env=environment,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as error:
         raise IntegrationError("Could not start Codex. Check that codex --version works, then retry setup.") from error

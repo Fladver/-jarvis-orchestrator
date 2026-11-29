@@ -66,7 +66,7 @@ def create_dashboard_server(store, *, port=0, token=None):
             if not self._local():
                 return False
             supplied = self.headers.get('Authorization', '')
-            if not hmac.compare_digest(supplied, 'Bearer ' + session_token):
+            if not hmac.compare_digest(supplied.encode('utf-8'), ('Bearer ' + session_token).encode('ascii')):
                 self._json(401, {'error': 'Open the complete private URL printed by jarvis dashboard'})
                 return False
             return True

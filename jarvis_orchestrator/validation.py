@@ -65,17 +65,36 @@ def parse_nunit_report(path):
     if name not in {'test-run', 'test-results'}:
         raise CheckError('Expected a Unity NUnit test-run or test-results report')
     counters = root.attrib
-    total = _count(counters, 'total')
-    failed = sum(_count(counters, key) for key in ('failed', 'failures', 'errors'))
-    skipped = sum(_count(counters, key) for key in ('skipped', 'ignored', 'inconclusive', 'not-run'))
-    passed = _count(counters, 'passed', total - failed - skipped)
+    if name == 'test-results':
+        # NUnit 2's total counts executed cases. not-run is an aggregate of
+        # ignored + skipped + invalid, not an additional disjoint category.
+        # Normalize to the same all-selected-cases count returned for NUnit 3.
+        executed = _count(counters, 'total')
+        invalid = _count(counters, 'invalid')
+        ignored = _count(counters, 'ignored') + _count(counters, 'skipped')
+        not_run = _count(counters, 'not-run', ignored + invalid)
+        inconclusive = _count(counters, 'inconclusive')
+        errors = _count(counters, 'errors') + _count(counters, 'failures')
+        if not_run < ignored + invalid:
+            raise CheckError('NUnit 2 not-run counters are inconsistent')
+        total = executed + not_run
+        failed = errors + invalid
+        skipped = not_run - invalid + inconclusive
+        passed = executed - errors - inconclusive
+    else:
+        total = _count(counters, 'total')
+        failed = _count(counters, 'failed')
+        skipped = _count(counters, 'skipped') + _count(counters, 'inconclusive')
+        passed = _count(counters, 'passed', total - failed - skipped)
     result = counters.get('result', '').lower()
-    if failed or result in {'failed', 'failure', 'error', 'cancelled'} or counters.get('success', '').lower() == 'false':
+    bad_results = {'failed', 'failure', 'error', 'cancelled', 'invalid', 'notrunnable'}
+    if failed or result in bad_results or counters.get('success', '').lower() == 'false':
         raise CheckError('Unity test report contains failed tests')
-    cases = [node for node in root.iter() if _tag(node) == 'test-case']
+    cases = [node for node in root.iter() if _tag(node) in {'test-case', 'test-suite'}]
     for case in cases:
-        if (case.attrib.get('result', '').lower() in {'failed', 'failure', 'error', 'cancelled'}
-                or case.attrib.get('success', '').lower() == 'false'):
+        outcome = case.attrib.get('result', '').lower()
+        if (outcome in bad_results or (case.attrib.get('success', '').lower() == 'false'
+                                      and outcome not in {'ignored', 'skipped', 'inconclusive', 'explicit'})):
             raise CheckError('Unity test report contains a failed test case')
     if total <= 0 or passed <= 0 or passed + failed + skipped > total:
         raise CheckError('Unity did not execute a passing test; empty/all-skipped reports are not acceptance')

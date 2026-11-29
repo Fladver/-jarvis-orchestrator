@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
@@ -195,6 +196,25 @@ class CapabilityTests(unittest.TestCase):
         document["data"]["models"][0]["model"] = "invented-model"
         cache.write_text(json.dumps(document))
         self.assertIsNone(self.get()["models"])
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows npm shim regression")
+    def test_windows_npm_codex_shim_probes_through_node_without_batch_shell(self):
+        if shutil.which("node.exe") is None:
+            self.skipTest("Node is required for the real npm-wrapper fixture")
+        npm = self.root / "npm install & spaces"
+        npm.mkdir()
+        shim = npm / "codex.cmd"
+        marker = self.root / "batch-was-run"
+        shim.write_text(f'@echo off\r\necho forbidden > "{marker}"\r\nexit /b 88\r\n')
+        script = npm / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+        script.parent.mkdir(parents=True)
+        script.write_text("const r = require('child_process').spawnSync(" + json.dumps(sys.executable) + ", [" +
+                          json.dumps(str(self.fake)) + ", ...process.argv.slice(2)], {stdio:'inherit', shell:false});\n"
+                          "process.exit(r.status === null ? 1 : r.status);\n", encoding="utf-8")
+        result = self.get(True, codex_command=str(shim), timeout=5)
+        self.assertTrue(result["refresh_succeeded"], result)
+        self.assertEqual(len(result["models"]), 2)
+        self.assertFalse(marker.exists(), "The batch shim must never be interpreted by cmd.exe")
 
 
 if __name__ == "__main__":
