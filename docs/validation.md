@@ -57,6 +57,8 @@ python -I /absolute/path/to/tests/installed_smoke.py
 
 [Workflow Tests](../.github/workflows/test.yml) запускает установку пакета, проверку console script, установленный smoke, полный unittest-набор и offline demo на **Python 3.11, 3.12 и 3.13**. Результаты опубликованных коммитов доступны в [GitHub Actions](https://github.com/Fladver/-jarvis-orchestrator/actions).
 
+Для исправлений **0.1.1**, commit `38c7b6e00e0d2a30d294bdce1ed55c6a5dc0ccbc`, обе удалённые проверки завершились успешно: [pull-request CI 46283381434](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46283381434) и [push CI 46283331695](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46283331695). Во всех трёх версиях Python прошли установка, установленный smoke, регрессионный набор и offline demo. После этого [PR №1](https://github.com/Fladver/-jarvis-orchestrator/pull/1) объединён в `main` коммитом `21798fa6a2828f36cd6049ef1ab09267be8621aa`. Дерево объединённого результата совпало с проверенным деревом `01979f8996f90322732b2872131d3c80069b889a`.
+
 Историческая версия 0.1.0 также прошла эту матрицу: [run 46279580183](https://github.com/Fladver/-jarvis-orchestrator/actions/runs/46279580183), commit `9891bb7b8139580da1725d6af7ad802a12378129`. Этот старый результат не подменяет проверку исправлений 0.1.1.
 
 ## Практические границы
