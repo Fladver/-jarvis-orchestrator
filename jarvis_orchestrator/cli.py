@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,8 @@ from .models import ValidationError, normalize_definition
 
 MAX_DEFINITION_BYTES = 1_048_576
 MAX_PROBE_OUTPUT_BYTES = 100_000
-_MUTATIONS = frozenset({"init", "create", "start", "run", "resume", "cancel", "export"})
+_MUTATIONS = frozenset({"init", "create", "start", "run", "resume", "cancel", "export",
+                        "setup", "plan", "ask", "execute", "apply", "disconnect", "update", "uninstall", "dashboard", "benchmark-prepare"})
 _STATUS_CODES = {"accepted": 0, "failed": 1, "blocked": 2, "exhausted": 3, "cancelled": 130}
 
 
@@ -31,7 +33,11 @@ class _Parser(argparse.ArgumentParser):
 
 def default_state_dir() -> Path:
     configured = os.environ.get("JARVIS_STATE_DIR")
-    return Path(configured).expanduser() if configured else Path.home() / ".local" / "state" / "jarvis-orchestrator"
+    if configured:
+        return Path(configured).expanduser()
+    if os.name == 'nt':
+        return Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'JarvisOrchestrator' / 'state'
+    return Path.home() / ".local" / "state" / "jarvis-orchestrator"
 
 
 def assert_operator() -> None:
@@ -74,7 +80,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--state-dir", type=Path, default=default_state_dir(), help="State directory (or JARVIS_STATE_DIR)")
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
-    commands.add_parser("validate", help="Validate a workflow without opening state").add_argument("workflow", type=Path)
+    validate = commands.add_parser("validate", help="Validate a workflow and warn about common destructive commands")
+    validate.add_argument("workflow", type=Path)
+    validate.add_argument("--strict-warnings", action="store_true", help="Exit 3 for destructive-command warnings (still does not prove safety)")
     for name in ("create", "start"):
         command = commands.add_parser(name, help="Register a workflow" if name == "create" else "Register and execute a workflow")
         command.add_argument("workflow", type=Path)
@@ -93,6 +101,8 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--global-workers", type=int, default=2)
     commands.add_parser("doctor", help="Check installed tools without authenticating or invoking a model")
     commands.add_parser("mcp", help="Serve MCP over newline-delimited JSON-RPC on stdio")
+    from .commands import add_commands
+    add_commands(commands)
     return parser
 
 
@@ -100,8 +110,6 @@ def _probe(argv: list[str]) -> tuple[bool, str]:
     # Use the same managed process group as workers: a broken version/help
     # executable must not allocate unlimited memory or leave descendants.
     from .process import run_process
-    if not sys.platform.startswith("linux"):
-        return False, "Version/help probes require Linux/WSL"
     try:
         with tempfile.TemporaryDirectory(prefix="jarvis-doctor-") as directory:
             result = run_process(argv, cwd=Path.cwd(), env=dict(os.environ), log_dir=directory,
@@ -123,10 +131,15 @@ def _probe(argv: list[str]) -> tuple[bool, str]:
 
 def doctor() -> dict:
     """Only inspect tool versions/help; never read credentials or run a model."""
+    supported = sys.platform.startswith('linux') or os.name == 'nt' or sys.platform == 'darwin'
     checks = {
         "python": {"ok": sys.version_info >= (3, 11), "version": platform.python_version()},
-        "platform": {"ok": sys.platform.startswith("linux"), "name": platform.system()},
+        "platform": {"ok": supported, "name": platform.system(), 'experimental': sys.platform == 'darwin'},
     }
+    if sys.platform == 'darwin':
+        import importlib.util
+        checks['psutil'] = {'ok': importlib.util.find_spec('psutil') is not None,
+                            'purpose': 'Experimental macOS process identity; install jarvis-orchestrator[macos]'}
     git = shutil.which("git")
     git_ok, git_output = _probe([git, "--version"]) if git else (False, "Executable not found")
     checks["git"] = {"ok": git_ok, "version" if git_ok else "error": git_output.strip().splitlines()[0] if git_output.strip() else ""}
@@ -148,7 +161,14 @@ def doctor() -> dict:
 def _emit(value) -> None:
     # ASCII escaping keeps error messages JSON-safe even for an invalid input
     # containing escaped lone surrogates in unknown field names.
-    print(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")), flush=True)
+    try:
+        print(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")), flush=True)
+    except OSError as error:
+        # The Windows CRT can report a disconnected pipe as EINVAL (CPython
+        # bpo-35754). Normalize only this output operation, never file errors.
+        if os.name == "nt" and error.errno == errno.EINVAL:
+            raise BrokenPipeError(errno.EPIPE, "Output reader disconnected") from error
+        raise
 
 
 def _error(error: Exception, code: int) -> int:
@@ -189,14 +209,21 @@ def _main(argv: list[str] | None = None) -> int:
     store = None
     execution_run_id = None
     try:
+        if not (sys.argv[1:] if argv is None else argv):
+            from .commands import welcome
+            welcome()
+            return 0
         arguments = _parser().parse_args(argv)
         command = arguments.command
         if command in _MUTATIONS:
             assert_operator()
         if command == "validate":
+            from .safety import workflow_warnings
             definition = load_definition(arguments.workflow)
-            _emit({"valid": True, "definition": definition})
-            return 0
+            warnings = workflow_warnings(definition)
+            _emit({"valid": True, "definition": definition, 'warnings': warnings,
+                   'safety_note': 'Structural validation and warnings do not establish command safety.'})
+            return 3 if arguments.strict_warnings and any(w['severity'] == 'warning' for w in warnings) else 0
         if command == "doctor":
             result = doctor()
             _emit(result)
@@ -208,8 +235,16 @@ def _main(argv: list[str] | None = None) -> int:
                 return serve(arguments.state_dir)
             except KeyboardInterrupt:
                 return 130
+            except BrokenPipeError:
+                # The outer entry point silences the buffered stdout before
+                # interpreter shutdown; never emit CLI JSON onto MCP stdout.
+                raise
             except OSError:
                 return 1
+
+        from .commands import PRODUCT_COMMANDS, handle
+        if command in PRODUCT_COMMANDS:
+            return handle(arguments)
 
         from .storage import Store
         store = Store(arguments.state_dir, global_workers=arguments.global_workers if command == "init" else None)

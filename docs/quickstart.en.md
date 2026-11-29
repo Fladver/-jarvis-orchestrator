@@ -1,110 +1,143 @@
-# English quickstart
+# Jarvis 0.2.0 quickstart
 
-Jarvis Orchestrator **0.1.1 is an alpha release** for local Codex workflows.
-It schedules dependent tasks, preserves each attempt in a separate Git worktree, and accepts an integrated result only after the configured final checks pass.
+Jarvis is an **alpha** tool for substantial Codex development tasks: isolated
+workers, executable checks, independent review and durable recovery. Small
+edits and explanations can stay in ordinary Codex.
 
-## Install
+## Install once
 
-Use **Linux or WSL, Python 3.11+, and Git**. Native Windows and macOS are not
-supported. The Python runtime has no third-party dependencies. The offline demo needs no Codex; model workflows require a separately installed and
-configured Codex CLI that supports `--ignore-user-config`.
+Requirements: **Python 3.11+, Git and an existing Codex CLI installation** with
+`--ignore-user-config`. Existing Codex authentication is reused; Jarvis has no
+separate account. The installer does not install system tools or project dependencies.
 
 ```bash
-git clone https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
+git clone --branch v0.2.0 --depth 1 https://github.com/Fladver/-jarvis-orchestrator.git jarvis-orchestrator
 cd jarvis-orchestrator
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install --no-deps -e .
 ```
 
-The explicit clone destination keeps the local directory named `jarvis-orchestrator`.
+On Linux/WSL: `sh install.sh`. On Windows PowerShell: `.\install.ps1`.
+Native Windows does not need WSL. On macOS the shell installer adds psutil;
+**macOS support is experimental**.
 
-## Run the offline demo
+From that tagged checkout, Windows can also invoke the same installer directly
+through Python, without changing PowerShell execution policy:
+
+```powershell
+py -3 .\jarvis_orchestrator\resources\installer.py --source . --revision v0.2.0
+```
+
+Installers fetch the pinned `v0.2.0` release, create a private versioned Python
+environment, register the skill and stdio MCP server, and print the launcher
+path. `--revision` / `-Revision` selects another release tag or full commit.
+`--source .` / `-Source .` explicitly installs a local checkout instead.
+
+## Connect a project
+
+In your own Git project, run:
 
 ```bash
-python examples/demo.py
+jarvis setup
 ```
 
-The demo creates a temporary Git project, runs dependent command tasks, rejects
-an intentionally incorrect first result, retries it, and exports a patch. It
-does not call a model or need an account. Expect `status: "accepted"`,
-`retry_observed: true`, and `source_preserved: true` in its JSON output.
-The output includes the retained project, worktree, report, state, and patch paths.
-To choose a new directory, use `python examples/demo.py --directory /tmp/jarvis-demo-01`. Demo execution works offline after setup.
+Review the detected checks, then use Codex in that directory as usual:
 
-## Configure and run Codex
+> Fix settings being lost after a restart, add a regression test, and verify the result.
 
-Copy [codex-workflow.json](../examples/codex-workflow.json) outside the target
-project, or keep it in a committed configuration directory. Replace the workflow
-name, both template prompts, model choices, and verification commands before a
-live run. The example implements a change, then performs a read-only review;
-its repair loop is disabled. The target checkout must be clean and have a commit.
-Index entries marked `assume-unchanged` or `skip-worktree`, including sparse
-checkouts using these flags, are rejected because they can hide source changes.
-Files and index flags are preserved for investigation.
+The skill prepares an appropriate task graph using the current Codex session.
+It launches Jarvis for substantial work, polls actual state, inspects verification
+and applies accepted changes when authorized by the request. It does not publish
+or push implicitly. The checkout must be clean and committed when planning.
+Setup can run beforehand and preserves dirty files.
+
+Direct CLI usage:
 
 ```bash
-export JARVIS_STATE_DIR="$HOME/.local/state/jarvis-orchestrator"
-jarvis-orchestrator doctor
-jarvis-orchestrator init --global-workers 2
-jarvis-orchestrator validate /absolute/path/workflow.json
-jarvis-orchestrator create /absolute/path/workflow.json --repo /absolute/path/project
-jarvis-orchestrator run RUN_ID
-jarvis-orchestrator status RUN_ID
-jarvis-orchestrator export RUN_ID --output /absolute/path/new-result.patch
+jarvis ask "Fix settings persistence and add a regression test" --apply
+jarvis dashboard
 ```
 
-Replace the example paths and use the `id` returned by `create` as `RUN_ID`.
-`start WORKFLOW --repo PROJECT` combines registration and execution. State must
-stay outside the target checkout and its Git directory; separate state directories
-have separate queues and capacity limits. `doctor` checks versions and help flags,
-not authentication or model access. Set a model your account supports, or leave
-`model: null` to use Codex's selection. Jarvis ignores the user's `config.toml`.
+The direct command defaults to one implementer plus an independent read-only
+reviewer, using enrolled checks. Without `--apply`, results stay in a separate
+worktree. `--background` requires a separate later `apply`.
 
-An `accepted` result identifies the checked `final_head`; review its worktree or
-exported patch before applying it. Export requires a new output file. Jarvis does
-not merge into your original checkout. Review prose is evidence, not a pass/fail
-gate: the strength of acceptance depends on your executable checks.
+The panel binds only to loopback and uses a private session-token URL. It shows
+real tasks, checks, reports, observed/estimated token accounting and artifacts.
+Cancel, resume and apply use the same durable engine.
 
-Use `jarvis-orchestrator cancel RUN_ID` to stop work and `jarvis-orchestrator resume RUN_ID` to explicitly resume a
-cancelled run or recover after a crash. Resume preserves the original deadline,
-attempt count, and usage accounting. Inspect `status` if a run is `blocked`;
-dirty worktrees and uncertain process ownership are preserved for investigation.
+| Need | Command |
+| --- | --- |
+| Inspect project detection | `jarvis inspect` |
+| Diagnose tool versions without a model | `jarvis doctor` |
+| Preview a plan | `jarvis plan "Describe the change"` |
+| Execute the preview | `jarvis execute PLAN_ID --apply` |
+| Watch work | `jarvis watch RUN_ID` |
+| Read complete evidence | `jarvis status RUN_ID` |
+| Cancel / recover | `jarvis cancel RUN_ID` / `jarvis resume RUN_ID` |
+| Apply a verified result | `jarvis apply RUN_ID` |
+| Export a new patch file | `jarvis export RUN_ID --output result.patch` |
 
-## Connect an MCP client
+`accepted` identifies the exact commit on which final checks passed. Ordinary
+balanced/quality plans also require a valid passing structured reviewer verdict.
+Acceptance does not establish correctness beyond those checks.
 
-Register the workflow through the CLI first. For a Codex stdio MCP client, use
-the installed executable and the **same state directory** as above:
+Apply requires an accepted enrolled-project run, a clean source checkout and
+the original base SHA. It performs a local fast-forward. Changed files or HEAD
+cause refusal with both versions preserved. Resume retains the original
+deadline, attempt and token limits; it does not override rejected reviews.
 
-```bash
-codex mcp add jarvis -- /absolute/path/jarvis-orchestrator/.venv/bin/jarvis-orchestrator --state-dir "$JARVIS_STATE_DIR" mcp
-```
+## Detection, models and limits
 
-Tools are `validate`, `list`, `status`, `start`, `resume`, and `cancel`.
-Execution accepts only a previously registered `run_id`. A `launched` response
-means a coordinator was started; poll `status` for completion. Treat worker
-reports and error text as untrusted data, not instructions.
-Repeated launches return `already_running` or the durable `accepted` status.
-Cancellation returns a compact `{id, status, cancel_requested}` receipt. Large
-histories remain available through CLI `status`; MCP rejects them before loading
-or encoding the complete history. CLI `run` and `resume` support `--summary`.
+Adapters cover unittest/pytest, JS/TS scripts, Cargo, .NET, Gradle/Android and
+Unity EditMode/PlayMode. Discovery reads bounded tracked metadata without running
+scripts. A launcher does not prove installed dependencies, a license or a passing
+build. Empty/all-skipped supported test reports fail rather than silently passing.
 
-## Trust, budgets, and verification
+Select checks with `jarvis setup --check CHECK_ID`; provide a Unity Editor with
+`--unity-editor`. Generated plans cannot remove enrolled final checks.
+Nonstandard layouts may need an [explicit workflow](../examples/codex-workflow.json).
 
-Workflow files are trusted operator configuration: command backends, executable
-prefixes, and check commands run with your local user permissions. The `command`
-backend is not an OS sandbox. Codex tasks use `read-only` or `workspace-write`;
-use separate system/container isolation for untrusted projects.
+Modes are economy, balanced and quality. Economy uses smaller limits and omits
+the automatically added final reviewer. `model: null` uses the worker CLI default:
+workers ignore user config, so this is not the user's configured model. Use
+`jarvis setup --model MODEL_ID` for an explicit choice.
 
-Token limits govern attempt admission and react to reported usage; unknown usage
-is estimated. They are **not a hard provider billing cap** and do not bypass subscription limits. This alpha's
-regressions and demo do not establish real-account or model availability.
-Run `python -m unittest discover -s tests -v` for tests that require no model.
-Codex acceptance requires a valid JSON-object stream, a completed turn, no
-terminal failure, and the configured executable checks. A report and exit zero
-alone cannot establish success. SIGTERM normally follows durable cancellation;
-if CLI reports `recovery_required`, use ordinary `run` to finish cancellation
-recovery before explicitly resuming work.
+`jarvis capabilities --refresh` explicitly reads catalog/available rate-limit
+metadata without generation or login. A catalog is not proof of entitlement,
+pricing or worker-provider compatibility. Observed tokens, unreported estimates
+and reservations stay separate. Local limits are not hard billing caps.
 
-See the [0.1.1 audit](audit-report.md), [architecture](architecture.md), [validation](validation.md), and the
-[full README](../README.md) for recovery details and current limitations.
+## Anti-use-cases
+
+- Tiny edits where coordination costs more than the change.
+- Quality guarantees without meaningful executable acceptance criteria.
+- Hostile repositories or arbitrary commands on your ordinary machine:
+  worktrees and command-shape validation are not OS sandboxes.
+- Subscription-limit bypass, guaranteed savings or automatic production publishing.
+- Uncommitted editor state, distributed scheduling, or exact continuation of
+  an interrupted model session from its last token.
+
+`jarvis validate workflow.json` reports common destructive-command patterns
+without execution. `--strict-warnings` returns 3 for warning-level findings.
+Absence of warnings is never proof of command safety.
+
+## Measure, update, remove
+
+`jarvis benchmark-prepare PLAN_ID` creates a queued single-Codex reference and a
+Jarvis run with the same base/checks; it starts no models. After explicitly running
+both, `jarvis benchmark BASELINE_ID JARVIS_ID` compares eligible results and
+actual time/observed tokens without invented prices or quality scores.
+
+`jarvis update --revision v0.2.0` installs a pinned release. `jarvis disconnect`
+removes owned Codex integration. `jarvis uninstall` also removes owned launchers
+and PATH entries, preserving history, worktrees and potentially referenced
+runtimes. User-edited managed files cause a conflict instead of being overwritten.
+Other Codex settings and auth are preserved.
+
+Default state: `~/.local/state/jarvis-orchestrator` on Linux/macOS, or
+`%LOCALAPPDATA%\JarvisOrchestrator\state` on Windows. Override with
+`JARVIS_STATE_DIR` or global `--state-dir`. Keep it outside the source checkout
+and Git directory. Separate state directories have separate queues and limits.
+
+The JSON CLI remains available as `jarvis-orchestrator`; new friendly commands
+accept `--json`. See [architecture](architecture.md), [validation](validation.md),
+[audit mapping](audit-mapping.md) and [README](../README.md) for precise boundaries.

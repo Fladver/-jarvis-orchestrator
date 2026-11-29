@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import sqlite3
 import threading
 
@@ -68,7 +69,7 @@ class StorageAuditTests(StorageCase):
         state_dir = self.root / 'future-state'
         state_dir.mkdir()
         path = state_dir / 'state.sqlite3'
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             db.execute("INSERT INTO settings VALUES ('schema_version','99')")
             db.execute('CREATE TABLE future_private_data (value TEXT)')
@@ -77,7 +78,7 @@ class StorageAuditTests(StorageCase):
         with self.assertRaisesRegex(RuntimeError, 'Unsupported state schema version: 99'):
             Store(state_dir)
         self.assertEqual(path.read_bytes(), before)
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertEqual(tables, {'settings', 'future_private_data'})
@@ -102,7 +103,7 @@ class StorageAuditTests(StorageCase):
         state_dir = self.root / 'unrelated-state'
         state_dir.mkdir()
         path = state_dir / 'state.sqlite3'
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute('CREATE TABLE unrelated_data (value TEXT)')
             db.execute("INSERT INTO unrelated_data VALUES ('preserve me')")
         before = path.read_bytes()

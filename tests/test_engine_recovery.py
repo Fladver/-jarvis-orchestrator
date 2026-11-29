@@ -38,6 +38,14 @@ def workflow(*, command=None):
 
 
 def process_alive(pid):
+    if os.name == "nt":
+        return process_start_token(pid) is not None
+    if sys.platform == "darwin":
+        import psutil
+        try:
+            return psutil.Process(pid).status() not in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+        except psutil.NoSuchProcess:
+            return False
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         return fields[0] not in {"Z", "X"}
@@ -187,7 +195,12 @@ else:
         first.kill()
         first.communicate(timeout=5)
         self.assertEqual(self.store.get_run(run_id)["status"], "running")
-        self.assertTrue(process_alive(pids["worker"]))
+        if os.name == "nt":
+            # Windows closes the coordinator's last Job handle on death.
+            # Recovery must still settle its durable interrupted attempt.
+            self.wait_until(lambda: not process_alive(pids["worker"]) and not process_alive(pids["child"]))
+        else:
+            self.assertTrue(process_alive(pids["worker"]))
 
         replacement = self.coordinator(run_id)
         stdout, stderr = replacement.communicate(timeout=15)

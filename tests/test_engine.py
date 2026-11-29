@@ -43,7 +43,10 @@ class EngineTests(unittest.TestCase):
         value = {
             'name': 'engine-fixture', 'backend': {'kind': 'command'},
             'policy': {'sandbox': 'workspace-write'},
-            'limits': {'run_timeout_seconds': 20, 'worker_timeout_seconds': 5},
+            # Native Windows Git startup dominates these success-path tests;
+            # dedicated deadline/worker-timeout tests override these limits.
+            'limits': {'run_timeout_seconds': 90 if os.name == 'nt' else 20,
+                       'worker_timeout_seconds': 5},
             'tasks': tasks or [{'id': 'work', 'command': python("print('complete')"), 'max_attempts': 1}],
             'checks': checks or [{'argv': python('pass'), 'timeout_seconds': 5}],
         }

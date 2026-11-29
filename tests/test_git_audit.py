@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -140,13 +141,14 @@ class GitAuditTests(unittest.TestCase):
         self.assertEqual(artifact.read_bytes(), b"unexpected previous artifact\n")
         self.assertEqual(workspace.current_head(task), first["commit"])
 
+    @unittest.skipIf(os.name == "nt", "Windows filesystem rejects trailing spaces and control characters in names")
     def test_repository_paths_preserve_trailing_whitespace(self):
         for name in ("space ", "newline\n", "tab\t"):
             with self.subTest(name=name):
                 repo = self.make_repo(self.root / name)
                 info = workspace.inspect_repository(repo)
-                self.assertEqual(info["root"], str(repo))
-                self.assertEqual(info["common_dir"], str(repo / ".git"))
+                self.assertEqual(info["root"], str(repo.resolve()))
+                self.assertEqual(info["common_dir"], str((repo / ".git").resolve()))
                 task = Path(workspace.create_task_workspace(
                     info, self.state, "audit", "task", "attempt", info["head"],
                 )["path"])
@@ -268,10 +270,10 @@ class GitAuditTests(unittest.TestCase):
         self.assertEqual((integration / "c.txt").read_text(), "C\n")
         self.assertTrue(workspace.integration_contains(integration, c_sha, base_sha=self.base))
 
+    @unittest.skipIf(os.name == "nt", "Exercises POSIX control characters, symlinks and executable mode")
     def test_snapshot_roundtrip_preserves_unusual_names_symlinks_and_executable_mode(self):
         task = self.task()
-        names = ("line\nbreak.txt", " leading and trailing \t", "--flag", "literal[?].txt",
-                 os.fsdecode(b"nonutf8-\xff"))
+        names = ("line\nbreak.txt", " leading and trailing \t", "--flag", "literal[?].txt")
         for name in names:
             (task / name).write_bytes(b"\x00\xffbinary\r\n" + os.fsencode(name))
         (task / "tracked.txt").rename(task / "renamed file.txt")
@@ -291,6 +293,26 @@ class GitAuditTests(unittest.TestCase):
         self.assertTrue((restored / "link").is_symlink())
         self.assertEqual(os.readlink(restored / "link"), str(external))
         self.assertEqual(external.read_text(), "preserve target\n")
+
+    @unittest.skipIf(os.name == "nt", "Requires POSIX raw-byte filenames")
+    def test_snapshot_roundtrip_preserves_non_utf8_filename_when_supported(self):
+        task = self.task()
+        raw_name = b"nonutf8-\xff"
+        name = os.fsdecode(raw_name)
+        content = b"\x00\xffbinary\r\n" + raw_name
+        try:
+            (task / name).write_bytes(content)
+        except OSError as error:
+            if error.errno == errno.EILSEQ:
+                self.skipTest("Filesystem rejects non-UTF-8 filenames")
+            raise
+        except UnicodeEncodeError:
+            self.skipTest("Filesystem encoding cannot represent the raw-byte filename")
+        result = self.snapshot(task)
+        restored = self.task("restore")
+        git(restored, "apply", "--index", result["patch"])
+        self.assertEqual((restored / name).read_bytes(), content)
+        self.assertIn(raw_name, git(restored, "ls-files", "-z").split(b"\0"))
 
     def test_external_edit_during_merge_is_preserved_and_not_reported_clean(self):
         integration = Path(workspace.create_integration(
@@ -319,7 +341,12 @@ class GitAuditTests(unittest.TestCase):
         original = os.link
 
         def create_link_before_publish(source, output):
-            Path(output).symlink_to(target)
+            try:
+                Path(output).symlink_to(target)
+            except OSError as error:
+                if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Creating symlinks requires Windows Developer Mode or privileges")
+                raise
             return original(source, output)
 
         with patch.object(workspace.os, "link", side_effect=create_link_before_publish):

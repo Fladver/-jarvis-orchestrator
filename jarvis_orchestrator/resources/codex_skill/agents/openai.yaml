@@ -1,0 +1,11 @@
+interface:
+  display_name: "Jarvis"
+  short_description: "Verified development tasks in your existing project"
+  default_prompt: "Use $jarvis to implement this change and verify the result in my connected project."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "jarvis"
+      description: "Local Jarvis project plans, workers, checks and progress"
+policy:
+  allow_implicit_invocation: true

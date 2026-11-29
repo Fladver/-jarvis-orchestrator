@@ -29,21 +29,92 @@ _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _RECORD_NAME = "ownership.json"
 _IDENTITY = ["-c", "user.name=Jarvis Orchestrator", "-c", "user.email=jarvis@localhost"]
+_WINDOWS = os.name == "nt"
+_METADATA_COMMANDS = frozenset({"rev-parse", "merge-base", "symbolic-ref", "ls-tree", "rev-list"})
+_INDEX_METADATA_ARGUMENTS = frozenset({
+    ("ls-files", "-v", "-z"),
+    ("ls-files", "--stage", "-z"),
+    ("ls-files", "--unmerged", "-z"),
+})
 
 
-def _environment() -> dict[str, str]:
+def _environment(*, read_user_config: bool = False) -> dict[str, str]:
     # Inherited GIT_DIR/INDEX_FILE/CONFIG_COUNT must not redirect a worker's Git
     # operation into another repository. No network operation is performed here.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"})
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"})
+    if not read_user_config:
+        env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
     return env
 
 
+def _line_ending_options(cwd: str | Path) -> list[str]:
+    """Copy only effective scalar line-ending settings into isolated Git.
+
+    Windows repositories commonly rely on system/global core.autocrlf. Ignoring
+    it can make an untouched CRLF checkout appear dirty or change its checkout
+    representation. A config-only query cannot run hooks/filters/fsmonitor; the
+    actual Git operation still suppresses all ambient executable configuration.
+    Repository/worktree settings retain Git's normal precedence.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "-c", "core.fsmonitor=false", "config", "--null",
+             "--get-regexp", r"^core\.(autocrlf|eol)$"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_environment(read_user_config=True), timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitError(f"Cannot inspect Git line-ending settings in {cwd}: {exc}") from exc
+    if result.returncode == 1 and not result.stdout:
+        return []  # Neither setting is configured: preserve Git's defaults.
+    if result.returncode != 0 or len(result.stdout) > 65536:
+        raise GitError(f"Cannot inspect bounded Git line-ending settings in {cwd}.")
+    values: dict[str, str | None] = {}
+    try:
+        for entry in result.stdout.split(b"\0"):
+            if not entry:
+                continue
+            key, separator, value = entry.partition(b"\n")
+            name = key.decode("ascii").lower()
+            if name not in {"core.autocrlf", "core.eol"}:
+                raise ValueError("Unexpected setting")
+            values[name] = value.decode("ascii").lower() if separator else None
+    except (UnicodeError, ValueError) as exc:
+        raise GitError("Invalid Git line-ending configuration response.") from exc
+    options: list[str] = []
+    for name, value in values.items():
+        if name == "core.autocrlf":
+            if value is None or value in {"true", "yes", "on"}:
+                value = "true"
+            elif value in {"", "false", "no", "off"}:
+                value = "false"
+            elif re.fullmatch(r"[+-]?[0-9]{1,10}", value):
+                value = "true" if int(value) else "false"
+            elif value != "input":
+                raise GitError("Unsupported Git core.autocrlf setting.")
+        elif value not in {"lf", "crlf", "native"}:
+            raise GitError("Unsupported Git core.eol setting.")
+        options.extend(["-c", f"{name}={value}"])
+    return options
+
+
 def _argv(cwd: str | Path, args: list[str]) -> list[str]:
+    # Enable Git for Windows' long *file* paths for this command and its Git
+    # children without modifying the user's local or global configuration.
+    # Git's separate GIT_DIR length guard still requires a compact worktree
+    # root; core.longpaths alone does not fix the old nested workspace layout.
+    platform_options = ["-c", "core.longpaths=true"] if _WINDOWS else []
+    # These exact metadata inspections never convert working-tree contents.
+    # Avoid a second Git process for each ownership/HEAD/index query. Every
+    # conversion-capable or unknown command (including option-prefixed calls
+    # and config itself) still reads fresh settings: there is no config cache.
+    metadata_only = (bool(args) and args[0] in _METADATA_COMMANDS
+                     or tuple(args) in _INDEX_METADATA_ARGUMENTS)
+    line_endings = [] if metadata_only else _line_ending_options(cwd)
     return ["git", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}",
             "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
-            "-c", "tag.gpgSign=false", *_IDENTITY, *args]
+            "-c", "tag.gpgSign=false", *platform_options, *line_endings, *_IDENTITY, *args]
 
 
 def _git(cwd: str | Path, args: list[str], *, check: bool = True,
@@ -152,11 +223,7 @@ def _atomic_json(destination: Path, record: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
-        directory = os.open(parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -164,6 +231,18 @@ def _atomic_json(destination: Path, record: dict[str, Any]) -> None:
 
 def _write_record(parent: Path, record: dict[str, Any]) -> None:
     _atomic_json(parent / _RECORD_NAME, record)
+
+
+def _sync_directory(path: Path) -> None:
+    # Windows does not allow os.open() of directories. Files are individually
+    # flushed and published with atomic filesystem operations on both systems.
+    if os.name == 'nt':
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _load_record(workspace: str | Path) -> tuple[dict[str, Any], dict[str, str]]:
@@ -230,7 +309,15 @@ def _create(repo: str | Path | Mapping[str, Any], state_dir: str | Path,
             raise GitError("State directory must be outside the source checkout and Git directory.")
     token = uuid.uuid4().hex
     label = f"{kind}-{token}" if task_id is None else f"task-{task_id}-{token}"
-    parent = state / "workspaces" / info["identity"] / f"run-{run_id}" / label
+    # Git for Windows rejects an explicit GIT_DIR over PATH_MAX - 40 even
+    # when core.longpaths is enabled. The former full identity/run/task nesting
+    # exceeded that limit under an ordinary user profile. A full fresh UUID
+    # reserves each Windows directory; ownership still uses the full durable
+    # repository/run/task/attempt identities below, never a shortened hash.
+    # Persisted paths are validated by their adjacent receipt, so older layouts
+    # remain recoverable and are neither moved nor reused.
+    parent = (state / "workspaces" / token if _WINDOWS else
+              state / "workspaces" / info["identity"] / f"run-{run_id}" / label)
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
     except OSError as exc:
@@ -344,8 +431,17 @@ def _identical_patch(temporary: str, destination: Path) -> bool:
             after = os.fstat(existing.fileno())
             live = destination.stat(follow_symlinks=False)
             fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
-            return all(getattr(before, key) == getattr(after, key) == getattr(live, key)
-                       for key in fields)
+            if any(getattr(before, key) != getattr(after, key) for key in fields):
+                return False
+            # CPython 3.12 on Windows exposes ChangeTime through fstat but
+            # preserves creation time as stat/lstat.st_ctime for compatibility.
+            # Compare ctime before/after on the same descriptor, not between
+            # those different APIs. File identity and mtime still bind the
+            # live non-symlink path; birthtime is compared when available.
+            live_fields = fields if not _WINDOWS else fields[:-1]
+            if _WINDOWS and hasattr(before, "st_birthtime_ns") and hasattr(live, "st_birthtime_ns"):
+                live_fields += ("st_birthtime_ns",)
+            return all(getattr(after, key) == getattr(live, key) for key in live_fields)
     except OSError:
         return False
 
@@ -390,11 +486,7 @@ def export_patch(repo_or_workspace: str | Path | Mapping[str, Any], base_sha: st
                 raise GitError(f"Patch destination already exists; preserved without overwrite: {destination}") from exc
         except OSError as exc:
             raise GitError(f"Cannot publish snapshot patch without overwriting: {exc}") from exc
-        directory = os.open(destination.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(destination.parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -439,21 +531,14 @@ def snapshot_changes(workspace: str | Path, base_sha: str,
 
 @contextmanager
 def _integration_lock(path: Path) -> Iterator[None]:
-    try:
-        import fcntl
-    except ImportError as exc:
-        raise GitError("Managed integration currently requires Linux/WSL file locking.") from exc
+    from .locks import FileLock
     lock_path = path.parent / "integration.lock"
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise GitError(f"Cannot open integration ownership lock: {exc}") from exc
+    lock = FileLock(lock_path)
     try:
         deadline = time.monotonic() + 30
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock.acquire()
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -461,7 +546,7 @@ def _integration_lock(path: Path) -> Iterator[None]:
                 time.sleep(0.02)
         yield
     finally:
-        os.close(fd)
+        lock.release()
 
 
 def integration_contains(integration_path: str | Path, worker_commit: str, *,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jarvis-orchestrator"
-version = "0.1.1"
+version = "0.2.0"
 description = "Durable Codex CLI workflows with preserved Git worktrees and independent verification"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,8 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -24,6 +26,10 @@ classifiers = [
 
 [project.scripts]
 jarvis-orchestrator = "jarvis_orchestrator.cli:main"
+jarvis = "jarvis_orchestrator.cli:main"
+
+[project.optional-dependencies]
+macos = ["psutil>=7.0,<8"]
 
 [project.urls]
 Source = "https://github.com/Fladver/-jarvis-orchestrator"
@@ -33,3 +39,6 @@ Documentation = "https://github.com/Fladver/-jarvis-orchestrator/blob/main/READM
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["jarvis_orchestrator*"]
+
+[tool.setuptools.package-data]
+jarvis_orchestrator = ["resources/codex_skill/*", "resources/codex_skill/**/*", "resources/dashboard.html"]

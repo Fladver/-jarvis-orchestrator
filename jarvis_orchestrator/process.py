@@ -1,4 +1,4 @@
-"""Bounded Linux subprocess execution and identity-checked process recovery.
+"""Bounded subprocess execution and identity-checked process recovery.
 
 Each command gets a new session/process group. Cleanup covers that managed
 group; it is not a cgroup or a boundary against commands deliberately escaping
@@ -41,12 +41,19 @@ _CLEANUP_LIMIT = 2.0
 
 
 def _require_linux() -> None:
+    if sys.platform == "darwin":
+        from .macos_process import require_macos
+        require_macos()
+        return
     if not sys.platform.startswith("linux") or not Path("/proc/self/stat").exists():
         raise ProcessError("Process management currently supports Linux/WSL with /proc only.")
 
 
 def _proc_info(pid: int) -> tuple[str, int, int, str] | None:
     """Return state, process group, session and start ticks, including zombies."""
+    if sys.platform == "darwin":
+        from .macos_process import proc_info
+        return proc_info(pid)
     try:
         text = Path(f"/proc/{pid}/stat").read_text()
     except (FileNotFoundError, ProcessLookupError):
@@ -57,7 +64,13 @@ def _proc_info(pid: int) -> tuple[str, int, int, str] | None:
 
 
 def process_start_token(pid: int) -> str | None:
-    """Identity receipt tied to both Linux boot and process start time."""
+    """A platform-specific creation identity, never a bare reusable PID."""
+    if os.name == "nt":
+        from .windows_process import process_start_token as windows_token
+        return windows_token(pid)
+    if sys.platform == "darwin":
+        from .macos_process import process_start_token as macos_token
+        return macos_token(pid)
     _require_linux()
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return None
@@ -83,6 +96,9 @@ def _group_exists(pgid: int) -> bool:
 
 def _group_has_live_members(pgid: int) -> bool:
     """Ignore dead zombies awaiting their parent's/reaper's wait()."""
+    if sys.platform == "darwin":
+        from .macos_process import group_has_live_members
+        return group_has_live_members(pgid)
     if not _group_exists(pgid):
         return False
     uncertain = False
@@ -99,6 +115,9 @@ def _group_has_live_members(pgid: int) -> bool:
 
 
 def _signal_group(pgid: int, sig: int) -> None:
+    if sys.platform == "darwin":
+        from .macos_process import signal_group
+        return signal_group(pgid, sig)
     try:
         os.killpg(pgid, sig)
     except ProcessLookupError:
@@ -112,6 +131,9 @@ def _exit_status_without_reaping(proc: subprocess.Popen) -> int | None:
     numeric group ID could then affect a reused ID. Keep the zombie until all
     group signals are finished, and only then let Popen.wait() reap it.
     """
+    if sys.platform == "darwin":
+        from .macos_process import exit_status_without_reaping
+        return exit_status_without_reaping(proc)
     try:
         status = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     except ChildProcessError as error:
@@ -147,6 +169,9 @@ def stop_owned_process(pid: int, start_token: str | None) -> bool:
     returns False. Likewise a reused PID or a process that is not its own
     session/group leader must never be signalled by this API.
     """
+    if os.name == "nt":
+        from .windows_process import stop_owned_process as windows_stop
+        return windows_stop(pid, start_token)
     _require_linux()
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
@@ -190,6 +215,14 @@ def run_process(
     strict_json requires every nonempty stdout line to be a JSON object, so a
     malformed terminal event cannot be ignored by a protocol consumer.
     """
+    if os.name == "nt":
+        from .windows_process import run_process as windows_run
+        return windows_run(
+            argv=argv, cwd=cwd, env=env, log_dir=log_dir, timeout=timeout,
+            cancel=cancel, on_json_event=on_json_event, on_spawn=on_spawn,
+            stdin_text=stdin_text, max_output_bytes=max_output_bytes,
+            strict_json=strict_json,
+        )
     _require_linux()
     if not isinstance(argv, list) or not argv or any(
         not isinstance(arg, str) or "\x00" in arg for arg in argv
@@ -296,6 +329,10 @@ def run_process(
         token = process_start_token(proc.pid)
         if token is None:
             raise ProcessError("Could not record a process start identity; refusing untracked execution.")
+        if sys.platform == "darwin":
+            # psutil cannot use waitid(WNOWAIT) on Darwin. Preserve the original
+            # creation identity for every subsequent non-reaping observation.
+            proc._jarvis_start_token = token
         if on_spawn is not None:
             on_spawn(proc.pid, token)
         cancelled = cancel is not None and bool(cancel())
