@@ -79,6 +79,7 @@ class InterfaceAuditTests(InterfaceCase):
             if stream is not None:
                 stream.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Uses catchable SIGTERM and Linux /proc descendant states")
     def test_sigterm_cancels_durable_run_and_stops_worker_descendants(self):
         store, run_id, marker = self.long_workflow()
         coordinator = subprocess.Popen(

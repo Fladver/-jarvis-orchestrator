@@ -194,11 +194,18 @@ class Engine:
         records = []
         for index, check in enumerate(checks):
             log_dir = self.store.run_dir(run_id) / 'checks' / f"{scope}-{uuid.uuid4().hex}-{index}"
+            artifacts = log_dir / 'artifacts'
+            artifacts.mkdir(mode=0o700, parents=True, exist_ok=True)
+            check_env = self._environment(definition, run_id,
+                                          attempt['task_id'] if attempt else None, attempt)
+            check_env['JARVIS_CHECK_ARTIFACTS'] = str(artifacts)
+            if attempt:
+                check_env['JARVIS_TASK_REPORT'] = str(self.store.run_dir(run_id) / 'attempts' / attempt['id'] / 'last-message.txt')
             self.store.event(run_id, 'check.started', {'scope': scope, 'head': head, 'argv': check['argv'], 'logs': str(log_dir)}, attempt_id=attempt_id)
             try:
                 result = self._process(
                     run_id, owner, attempt_id,
-                    argv=check['argv'], cwd=workspace, env=self._environment(definition, run_id), log_dir=log_dir,
+                    argv=check['argv'], cwd=workspace, env=check_env, log_dir=log_dir,
                     timeout=self._timeout(run_id, check['timeout_seconds']),
                     cancel=lambda: self._stopping(run_id, owner, stop),
                     max_output_bytes=definition['limits']['max_output_bytes'],

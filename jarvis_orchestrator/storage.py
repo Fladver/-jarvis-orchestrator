@@ -102,6 +102,13 @@ class Store:
                   command TEXT NOT NULL, result TEXT NOT NULL, created REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS attempts_active ON attempts(status,run_id);
                 CREATE INDEX IF NOT EXISTS events_run ON events(run_id,sequence);
+                CREATE TABLE IF NOT EXISTS product_projects (
+                  id TEXT PRIMARY KEY, profile TEXT NOT NULL, digest TEXT NOT NULL,
+                  created REAL NOT NULL, updated REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS product_plans (
+                  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES product_projects(id),
+                  payload TEXT NOT NULL, digest TEXT NOT NULL, created REAL NOT NULL,
+                  run_id TEXT UNIQUE REFERENCES runs(id));
             """
             # Keep first-time initialization atomic across competing clients.
             # executescript() would implicitly commit this version-check lock.
@@ -154,20 +161,18 @@ class Store:
 
     @contextmanager
     def run_lock(self, run_id):
-        if os.name != "posix":
-            raise RuntimeError("Execution currently requires Linux/WSL with POSIX file locks")
-        import fcntl
+        from .locks import FileLock
         directory = self.run_dir(run_id)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(directory / "coordinator.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        lock = FileLock(directory / "coordinator.lock")
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock.acquire()
             except BlockingIOError as error:
                 raise LockedRun(f"Run {run_id} already has a live coordinator") from error
             yield
         finally:
-            os.close(fd)
+            lock.release()
 
     def _event(self, db, run_id, kind, payload=None, task_id=None, attempt_id=None):
         db.execute("INSERT INTO events(run_id,task_id,attempt_id,kind,payload,created) VALUES (?,?,?,?,?,?)",
@@ -199,13 +204,18 @@ class Store:
     def create(self, definition, repository):
         run_id = uuid.uuid4().hex
         with self.transaction() as db:
-            db.execute("INSERT INTO runs(id,name,repository,definition,created) VALUES (?,?,?,?,?)",
-                       (run_id, definition["name"], _json(repository), _json(definition), time.time()))
-            for task in definition["tasks"]:
-                db.execute("INSERT INTO tasks(run_id,id,definition) VALUES (?,?,?)", (run_id, task["id"], _json(task)))
-            self._event(db, run_id, "run.registered", {"base_sha": repository["head"]})
+            self._create_in_transaction(db, run_id, definition, repository)
         self.run_dir(run_id).mkdir(parents=True, exist_ok=True, mode=0o700)
         return run_id
+
+    def _create_in_transaction(self, db, run_id, definition, repository):
+        """Share one transaction with a product plan's idempotency receipt."""
+        self.validate_run_id(run_id)
+        db.execute("INSERT INTO runs(id,name,repository,definition,created) VALUES (?,?,?,?,?)",
+                   (run_id, definition["name"], _json(repository), _json(definition), time.time()))
+        for task in definition["tasks"]:
+            db.execute("INSERT INTO tasks(run_id,id,definition) VALUES (?,?,?)", (run_id, task["id"], _json(task)))
+        self._event(db, run_id, "run.registered", {"base_sha": repository["head"]})
 
     def get_run(self, run_id):
         self.validate_run_id(run_id)

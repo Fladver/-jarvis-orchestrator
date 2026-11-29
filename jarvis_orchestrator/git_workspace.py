@@ -152,11 +152,7 @@ def _atomic_json(destination: Path, record: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
-        directory = os.open(parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -164,6 +160,18 @@ def _atomic_json(destination: Path, record: dict[str, Any]) -> None:
 
 def _write_record(parent: Path, record: dict[str, Any]) -> None:
     _atomic_json(parent / _RECORD_NAME, record)
+
+
+def _sync_directory(path: Path) -> None:
+    # Windows does not allow os.open() of directories. Files are individually
+    # flushed and published with atomic filesystem operations on both systems.
+    if os.name == 'nt':
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _load_record(workspace: str | Path) -> tuple[dict[str, Any], dict[str, str]]:
@@ -390,11 +398,7 @@ def export_patch(repo_or_workspace: str | Path | Mapping[str, Any], base_sha: st
                 raise GitError(f"Patch destination already exists; preserved without overwrite: {destination}") from exc
         except OSError as exc:
             raise GitError(f"Cannot publish snapshot patch without overwriting: {exc}") from exc
-        directory = os.open(destination.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(destination.parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -439,21 +443,14 @@ def snapshot_changes(workspace: str | Path, base_sha: str,
 
 @contextmanager
 def _integration_lock(path: Path) -> Iterator[None]:
-    try:
-        import fcntl
-    except ImportError as exc:
-        raise GitError("Managed integration currently requires Linux/WSL file locking.") from exc
+    from .locks import FileLock
     lock_path = path.parent / "integration.lock"
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise GitError(f"Cannot open integration ownership lock: {exc}") from exc
+    lock = FileLock(lock_path)
     try:
         deadline = time.monotonic() + 30
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock.acquire()
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -461,7 +458,7 @@ def _integration_lock(path: Path) -> Iterator[None]:
                 time.sleep(0.02)
         yield
     finally:
-        os.close(fd)
+        lock.release()
 
 
 def integration_contains(integration_path: str | Path, worker_commit: str, *,

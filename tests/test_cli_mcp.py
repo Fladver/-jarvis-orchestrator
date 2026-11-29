@@ -244,7 +244,8 @@ class MCPProtocolTests(InterfaceCase):
         fallback = initialize(MCPServer(self.state), "unrecognized-future-version")
         self.assertEqual(fallback["result"]["protocolVersion"], LATEST_PROTOCOL_VERSION)
         listing = server.handle(rpc("tools/list"))["result"]["tools"]
-        self.assertEqual({tool["name"] for tool in listing}, {"validate", "status", "list", "start", "resume", "cancel"})
+        self.assertEqual({tool["name"] for tool in listing}, {"validate", "status", "list", "start", "resume", "cancel",
+                                                            "projects", "plan", "plan_status", "execute", "apply", "history"})
         for tool in listing:
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
             if tool["name"] in {"start", "resume"}:
@@ -379,7 +380,8 @@ class MCPExecutionTests(InterfaceCase):
         self.assertEqual(code, 0, launcher.read_text())
         self.assertEqual(store.status(run_id)["status"], "accepted")
         self.assertFalse((repo / "result.txt").exists())
-        self.assertEqual(launcher.stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual(launcher.stat().st_mode & 0o777, 0o600)
         status = server.handle(rpc("tools/call", {"name": "status", "arguments": {"run_id": run_id}}))
         self.assertEqual(tool_value(status)["status"], "accepted")
 

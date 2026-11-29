@@ -365,7 +365,12 @@ class WorkspaceTests(unittest.TestCase):
         target = self.root / "untouched.txt"
         target.write_text("keep")
         link = self.root / "output.patch"
-        link.symlink_to(target)
+        try:
+            link.symlink_to(target)
+        except OSError as error:
+            if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                self.skipTest("Creating symlinks requires Windows Developer Mode or privileges")
+            raise
         with self.assertRaisesRegex(GitError, "symlink"):
             export_patch(self.repo, self.base, self.base, link)
         self.assertEqual(target.read_text(), "keep")

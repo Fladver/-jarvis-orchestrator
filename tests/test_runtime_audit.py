@@ -12,7 +12,6 @@ from unittest import mock
 from jarvis_orchestrator import process
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "Linux/WSL process identity required")
 class RuntimeAuditTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="jarvis-runtime-audit-")
@@ -43,6 +42,7 @@ class RuntimeAuditTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertTrue(result.timed_out)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Uses Linux waitid(WNOWAIT) to observe unreaped exit")
     def test_cancel_is_observed_after_final_event_and_worker_exit(self):
         spawned = []
         requested = []
@@ -90,6 +90,7 @@ class RuntimeAuditTests(unittest.TestCase):
                 self.assertEqual((self.root / f"clipped-{count}/stdout.log").stat().st_size,
                                  len(prefix + line))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Asserts Linux process-group signal identity")
     def test_group_leader_identity_remains_pinned_until_last_cleanup_signal(self):
         spawned = []
         observed = []
@@ -113,6 +114,7 @@ class RuntimeAuditTests(unittest.TestCase):
                         on_spawn=lambda pid, token: spawned.append((pid, token)))
         self.assertEqual(spawned, [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Exercises Linux SIGCHLD automatic reaping")
     def test_automatic_child_reaping_cannot_trigger_unowned_cleanup_signals(self):
         previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
         try:

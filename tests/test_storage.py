@@ -5,11 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -763,7 +763,6 @@ class CancellationAndLockTests(StorageCase):
         self.assertFalse(result["cancel_requested"])
         self.assertFalse(self.store.acquire_owner(run_id, "resumer", os.getpid(), "resumed", resume_cancelled=True))
 
-    @unittest.skipUnless(os.name == "posix", "Run coordination requires POSIX file locks")
     def test_run_lock_excludes_another_process_and_releases_on_normal_exit(self):
         run_id, _ = self.register(acquire=False)
         other_id, _ = self.register(acquire=False)
@@ -791,21 +790,25 @@ except LockedRun:
         self.assertEqual(released.returncode, 0, released.stderr)
         self.assertEqual(released.stdout.strip(), "acquired")
 
-    @unittest.skipUnless(os.name == "posix", "Run coordination requires POSIX file locks")
     def test_run_lock_is_released_when_coordinator_process_dies(self):
         run_id, _ = self.register(acquire=False)
+        ready = self.root / "lock-holder-ready"
         code = """import sys
+from pathlib import Path
 from jarvis_orchestrator.storage import Store
 with Store(sys.argv[1]).run_lock(sys.argv[2]):
     print('ready',flush=True)
+    Path(sys.argv[3]).touch()
     sys.stdin.read(1)
 """
-        child = subprocess.Popen([sys.executable, "-c", code, str(self.state_dir), run_id],
+        child = subprocess.Popen([sys.executable, "-c", code, str(self.state_dir), run_id, str(ready)],
                                  cwd=PROJECT_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)
         try:
-            readable, _, _ = select.select([child.stdout], [], [], 5)
-            self.assertTrue(readable, "Coordinator fixture did not acquire its lock")
+            deadline = time.monotonic() + 5
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), "Coordinator fixture did not acquire its lock")
             self.assertEqual(child.stdout.readline().strip(), "ready")
             with self.assertRaises(LockedRun):
                 with self.store.run_lock(run_id):

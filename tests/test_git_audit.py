@@ -140,6 +140,7 @@ class GitAuditTests(unittest.TestCase):
         self.assertEqual(artifact.read_bytes(), b"unexpected previous artifact\n")
         self.assertEqual(workspace.current_head(task), first["commit"])
 
+    @unittest.skipIf(os.name == "nt", "Windows filesystem rejects trailing spaces and control characters in names")
     def test_repository_paths_preserve_trailing_whitespace(self):
         for name in ("space ", "newline\n", "tab\t"):
             with self.subTest(name=name):
@@ -268,6 +269,7 @@ class GitAuditTests(unittest.TestCase):
         self.assertEqual((integration / "c.txt").read_text(), "C\n")
         self.assertTrue(workspace.integration_contains(integration, c_sha, base_sha=self.base))
 
+    @unittest.skipIf(os.name == "nt", "Exercises POSIX raw-byte filenames, control characters and executable mode")
     def test_snapshot_roundtrip_preserves_unusual_names_symlinks_and_executable_mode(self):
         task = self.task()
         names = ("line\nbreak.txt", " leading and trailing \t", "--flag", "literal[?].txt",
@@ -319,7 +321,12 @@ class GitAuditTests(unittest.TestCase):
         original = os.link
 
         def create_link_before_publish(source, output):
-            Path(output).symlink_to(target)
+            try:
+                Path(output).symlink_to(target)
+            except OSError as error:
+                if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Creating symlinks requires Windows Developer Mode or privileges")
+                raise
             return original(source, output)
 
         with patch.object(workspace.os, "link", side_effect=create_link_before_publish):

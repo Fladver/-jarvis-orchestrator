@@ -16,6 +16,7 @@ _OPERATIONAL_ENV = frozenset({
     "LANG", "TERM", "COLORTERM", "NO_COLOR", "CODEX_HOME",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
 })
 _AUTH_ENV = frozenset({"OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT"})
 _EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
@@ -36,7 +37,7 @@ def worker_environment(
     allowed = _OPERATIONAL_ENV | (_AUTH_ENV if inherit_auth_env else frozenset())
     result = {key: value for key, value in original.items()
               if isinstance(key, str) and isinstance(value, str)
-              and (key in allowed or key.startswith("LC_"))}
+              and (key.upper() in allowed or key.startswith("LC_"))}
     result["JARVIS_ORCHESTRATOR_CHILD"] = "1"
     result["JARVIS_CHILD"] = "1"
     return result
