@@ -30,6 +30,43 @@ class BlockedRun(RuntimeError):
 _REPORT_CHARS = 32_768
 
 
+class _CodexOutcome:
+    """Protocol completion is independent of the wrapper's OS exit status."""
+    def __init__(self):
+        self.completed = False
+        self.failure = None
+        self.stream_error = None
+
+    @staticmethod
+    def _message(value, fallback):
+        if isinstance(value, dict):
+            value = value.get('message')
+        # JSON permits escaped lone surrogates; SQLite/UTF-8 text does not.
+        return (value if isinstance(value, str) and value else fallback)[:4000].encode('utf-8', 'replace').decode('utf-8')
+
+    def observe(self, event):
+        kind = event.get('type')
+        if kind == 'turn.started':
+            self.completed = False
+        elif kind == 'turn.completed':
+            self.completed = True
+            # A transient stream error can be followed by a successful retry.
+            self.stream_error = None
+        elif kind == 'turn.failed':
+            self.failure = self._message(event.get('error'), 'turn.failed')
+        elif kind == 'error':
+            self.stream_error = self._message(event.get('message'), 'stream error')
+
+    def error(self):
+        if self.failure is not None:
+            return 'Codex turn failed: ' + self.failure
+        if self.stream_error is not None:
+            return 'Codex stream ended with an error: ' + self.stream_error
+        if not self.completed:
+            return 'Codex did not emit a completed turn'
+        return None
+
+
 def _process_ok(result):
     return result.returncode == 0 and not (result.timed_out or result.cancelled or result.output_limit)
 
@@ -194,6 +231,7 @@ class Engine:
         run = self.store.get_run(run_id)
         definition = run['definition']
         artifact_dir = self.store.run_dir(run_id) / 'attempts' / attempt['id']
+        dispatched = False
         try:
             workspace = git.create_task_workspace(run['repository'], self.store.state_dir, run_id,
                                                   spec['id'], attempt['id'], base_sha)['path']
@@ -215,9 +253,12 @@ class Engine:
             else:
                 argv = spec['command']
             sequence = 0
+            outcome = _CodexOutcome() if definition['backend']['kind'] == 'codex' else None
 
             def usage(event):
                 nonlocal sequence
+                if outcome is not None:
+                    outcome.observe(event)
                 tokens = extract_usage(event)
                 if tokens is not None:
                     sequence += 1
@@ -226,17 +267,23 @@ class Engine:
                     self.store.record_usage(attempt['id'], owner, str(sequence), tokens)
 
             self.store.event(run_id, 'worker.started', {'workspace': workspace, 'logs': str(artifact_dir / 'worker')}, spec['id'], attempt['id'])
+            dispatched = True
             result = self._process(
                 run_id, owner, attempt['id'],
                 argv=argv, cwd=workspace, env=env, log_dir=artifact_dir / 'worker',
                 timeout=self._timeout(run_id, definition['limits']['worker_timeout_seconds']),
                 cancel=lambda: self._stopping(run_id, owner, stop),
                 on_json_event=usage,
+                strict_json=definition['backend']['kind'] == 'codex',
                 stdin_text=prompt, max_output_bytes=definition['limits']['max_output_bytes'],
             )
-            self.store.settle_usage(attempt['id'], owner, reported_complete=_process_ok(result))
+            protocol_error = outcome.error() if outcome is not None else None
+            self.store.settle_usage(attempt['id'], owner,
+                                    reported_complete=_process_ok(result) and protocol_error is None)
             if not _process_ok(result):
                 raise RuntimeError('Worker ' + _process_error(result))
+            if protocol_error is not None:
+                raise RuntimeError(protocol_error)
             if definition['backend']['kind'] == 'codex':
                 info = output_file.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_size > definition['limits']['max_output_bytes']:
@@ -265,6 +312,8 @@ class Engine:
             stop.set()
             raise
         except Exception as error:
+            if not dispatched:
+                self.store.release_unstarted_reservation(attempt['id'], owner)
             self.store.finish_attempt(attempt['id'], owner, False, str(error)[-12000:])
             return None
 
@@ -287,9 +336,11 @@ class Engine:
     def _complete_prepared(self, run_id, owner, attempt, *, recovering=False):
         integration, current = self._integration(run_id)
         commit = attempt['commit_sha']
-        already_applied = bool(commit and git.integration_contains(integration['path'], commit))
+        already_applied = bool(commit and git.integration_contains(integration['path'], commit,
+                                                                   base_sha=attempt['base_sha']))
         if current != integration['head']:
-            recovered = (git.integration_result(integration['path'], commit, expected_previous=integration['head'])
+            recovered = (git.integration_result(integration['path'], commit, expected_previous=integration['head'],
+                                                 base_sha=attempt['base_sha'])
                          if recovering and commit else None)
             if recovered != current:
                 raise BlockedRun('Integration HEAD changed outside the exact recorded integration; worktrees retained')
@@ -330,7 +381,8 @@ class Engine:
             if current != integration['head']:
                 match = next((a for a in recoverable if a['commit_sha'] and
                               git.integration_result(integration['path'], a['commit_sha'],
-                                                     expected_previous=integration['head']) == current), None)
+                                                     expected_previous=integration['head'],
+                                                     base_sha=a['base_sha']) == current), None)
                 if match is None:
                     raise BlockedRun('Integration HEAD changed outside the exact recorded integration; worktrees retained')
                 self.store.set_integration(run_id, owner, dict(integration, head=current))
@@ -439,13 +491,20 @@ class Engine:
                 if attempt is None:
                     reasons.add(denied)
                     continue
+                submission_started = False
                 try:
                     integration, head = self._integration(run_id)
                     if head != integration['head']:
                         raise BlockedRun('Integration HEAD changed before task dispatch')
+                    # submit() can enqueue work and then be interrupted before
+                    # returning its Future. From this point, absence of a local
+                    # Future is not proof that no worker can start.
+                    submission_started = True
                     future = pool.submit(self._execute_attempt, run_id, owner, attempt, task['definition'], head, stop)
                 except BaseException:
-                    self.store.finish_attempt(attempt['id'], owner, False, 'Dispatch interrupted; no worker started', blocked=True)
+                    if not submission_started:
+                        self.store.release_unstarted_reservation(attempt['id'], owner)
+                        self.store.finish_attempt(attempt['id'], owner, False, 'Dispatch interrupted; no worker started', blocked=True)
                     raise
                 active[future] = attempt['id']
             if not active:

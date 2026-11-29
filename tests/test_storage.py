@@ -725,6 +725,7 @@ class CancellationAndLockTests(StorageCase):
         self.assertEqual(len(active), 1)
         self.assertEqual(active[0]["pid"], 12345)
         self.assertEqual(self.store.get_run(run_id)["reserved_tokens"], 100)
+        self.store.process_finished(run_id, owner, attempt["id"])
         self.store.finish_attempt(attempt["id"], owner, False, error="cancelled after cleanup")
         self.store.finish_run(run_id, owner, "cancelled")
         self.assertEqual(self.store.get_run(run_id)["estimated_tokens"], 100)

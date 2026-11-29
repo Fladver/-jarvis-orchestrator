@@ -105,6 +105,24 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
+def _exit_status_without_reaping(proc: subprocess.Popen) -> int | None:
+    """Observe completion while the child still pins its process-group ID.
+
+    Popen.poll() reaps an exited leader. Sending later cleanup signals to that
+    numeric group ID could then affect a reused ID. Keep the zombie until all
+    group signals are finished, and only then let Popen.wait() reap it.
+    """
+    try:
+        status = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError as error:
+        raise ProcessError("Managed child was reaped outside its process owner.") from error
+    if status is None:
+        return None
+    if status.si_code == os.CLD_EXITED:
+        return status.si_status
+    return -status.si_status
+
+
 def _finish_managed_group(pgid: int) -> bool:
     """Only for a process group this live invocation created itself."""
     _signal_group(pgid, signal.SIGTERM)
@@ -159,6 +177,7 @@ def run_process(
     on_spawn: Callable[[int, str | None], None] | None = None,
     stdin_text: str | None = None,
     max_output_bytes: int = 8_388_608,
+    strict_json: bool = False,
 ) -> ProcessResult:
     """Execute without a shell; retain bounded logs/tails and stream JSONL.
 
@@ -168,6 +187,8 @@ def run_process(
     Callback failures propagate after cleanup. Logs are stdout.log/stderr.log.
     on_spawn must commit its identity receipt before returning. The target is
     gated until then; coordinator death before release cannot launch it.
+    strict_json requires every nonempty stdout line to be a JSON object, so a
+    malformed terminal event cannot be ignored by a protocol consumer.
     """
     _require_linux()
     if not isinstance(argv, list) or not argv or any(
@@ -180,6 +201,11 @@ def run_process(
         raise ValueError("max_output_bytes must be a positive integer.")
     if stdin_text is not None and not isinstance(stdin_text, str):
         raise ValueError("stdin_text must be a string or None.")
+    if not isinstance(strict_json, bool):
+        raise ValueError("strict_json must be boolean.")
+    # Reject an unencodable prompt before opening the execution gate. A late
+    # encoding failure must not start a target that never receives its input.
+    input_bytes = (stdin_text or "").encode("utf-8")
 
     directory = Path(log_dir)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -187,29 +213,40 @@ def run_process(
     timed_out = cancelled = output_limit = False
     tails = {"stdout": bytearray(), "stderr": bytearray()}
     json_buffer = bytearray()
+    stdout_truncated = False
     captured = 0
     proc: subprocess.Popen | None = None
     gate_read: int | None = None
     gate_write: int | None = None
     selector = selectors.DefaultSelector()
     handles = {}
+    group_finished = False
 
     def json_line(line: bytes) -> None:
-        if on_json_event is None or not line.strip():
+        if (on_json_event is None and not strict_json) or not line.strip():
             return
         try:
             event = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError, RecursionError) as error:
+            # Valid-looking non-event stdout can exceed the JSON decoder's
+            # integer/depth limits. It remains a log line, not a callback error.
+            if strict_json:
+                raise ProcessError("Worker stdout contains an invalid JSONL event.") from error
             return
         if isinstance(event, dict):
-            on_json_event(event)
+            if on_json_event is not None:
+                on_json_event(event)
+        elif strict_json:
+            raise ProcessError("Worker stdout JSONL event must be an object.")
 
     def capture(name: str, data: bytes) -> None:
-        nonlocal captured, output_limit
+        nonlocal captured, output_limit, stdout_truncated
         room = max_output_bytes - captured
         accepted = data[:room]
         if len(data) > room:
             output_limit = True
+            if name == "stdout":
+                stdout_truncated = True
         if not accepted:
             return
         handles[name].write(accepted)
@@ -217,7 +254,7 @@ def run_process(
         tails[name].extend(accepted)
         if len(tails[name]) > _TAIL_BYTES:
             del tails[name][:-_TAIL_BYTES]
-        if name == "stdout" and on_json_event is not None:
+        if name == "stdout" and (on_json_event is not None or strict_json):
             json_buffer.extend(accepted)
             while True:
                 end = json_buffer.find(b"\n")
@@ -287,7 +324,7 @@ def run_process(
             stream = getattr(proc, name)
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, name)
-        pending = memoryview((stdin_text or "").encode("utf-8"))
+        pending = memoryview(input_bytes)
         input_offset = 0
         if proc.stdin is not None:
             if pending:
@@ -299,10 +336,11 @@ def run_process(
         killed = False
         while True:
             now = time.monotonic()
-            returncode = proc.poll()
-            if returncode is None and stop_started is None:
+            returncode = _exit_status_without_reaping(proc)
+            if stop_started is None:
                 if cancel is not None and cancel():
                     cancelled = True
+                now = time.monotonic()
                 if now - started >= timeout:
                     timed_out = True
             # Even a normally exiting parent may leave children/pipe handles.
@@ -314,6 +352,8 @@ def run_process(
             if stop_started is not None and not killed and now - stop_started >= _TERM_GRACE:
                 _signal_group(proc.pid, signal.SIGKILL)
                 killed = True
+            if returncode is not None and not selector.get_map():
+                break
 
             for key, _ in selector.select(0.03):
                 stream, name = key.fileobj, key.data
@@ -338,15 +378,25 @@ def run_process(
                 else:
                     close_pipe(stream)
                     if name == "stdout" and json_buffer:
-                        json_line(bytes(json_buffer))
+                        # A clipped prefix can happen to be a valid JSON object
+                        # even though the original line was not. Only a real
+                        # EOF on an untruncated stream may finish a JSONL event.
+                        if not stdout_truncated:
+                            json_line(bytes(json_buffer))
                         json_buffer.clear()
-            if proc.poll() is not None and not selector.get_map():
+            if returncode is not None and not selector.get_map():
                 break
             if stop_started is not None and time.monotonic() - stop_started > _CLEANUP_LIMIT:
                 raise ProcessError("Command left live processes or open pipes after process-group cleanup.")
 
         if not _finish_managed_group(proc.pid):
             raise ProcessError("Managed process group did not terminate; task cannot be accepted.")
+        group_finished = True
+        # Final events can themselves request a stop (for example, observed
+        # usage exhausting the run budget) after the child has already exited.
+        if cancel is not None and cancel():
+            cancelled = True
+        proc.wait(timeout=1)
         return ProcessResult(
             returncode=proc.returncode,
             timed_out=timed_out, cancelled=cancelled, output_limit=output_limit,
@@ -360,16 +410,25 @@ def run_process(
         for descriptor in (gate_read, gate_write):
             if descriptor is not None:
                 os.close(descriptor)
-        if proc is not None:
-            _finish_managed_group(proc.pid)
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-            for name in ("stdin", "stdout", "stderr"):
-                stream = getattr(proc, name)
-                if stream is not None and not stream.closed:
-                    stream.close()
-        selector.close()
-        for handle in handles.values():
-            handle.close()
+        try:
+            if proc is not None:
+                try:
+                    if not group_finished:
+                        # External SIGCHLD handlers/automatic reaping must not
+                        # turn an exception path into signals to an unpinned PID.
+                        _exit_status_without_reaping(proc)
+                        _finish_managed_group(proc.pid)
+                finally:
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+        finally:
+            if proc is not None:
+                for name in ("stdin", "stdout", "stderr"):
+                    stream = getattr(proc, name)
+                    if stream is not None and not stream.closed:
+                        stream.close()
+            selector.close()
+            for handle in handles.values():
+                handle.close()

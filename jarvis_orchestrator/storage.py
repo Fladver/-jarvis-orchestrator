@@ -24,6 +24,10 @@ class LeaseLost(RuntimeError):
     """The caller no longer owns the durable execution."""
 
 
+class StatusTooLarge(RuntimeError):
+    """A bounded reader must use the CLI for the complete run history."""
+
+
 class RunStopped(RuntimeError):
     """A durable cancellation/deadline/budget prevents accepting this run."""
     def __init__(self, reason):
@@ -43,8 +47,17 @@ class Store:
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.state_dir / "state.sqlite3"
         with closing(self._connect()) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("""
+            db.execute('BEGIN IMMEDIATE')
+            # Inspect an existing version before any persistent PRAGMA or DDL.
+            # An older binary must not mutate a database from a newer release.
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if tables and 'settings' not in tables:
+                raise RuntimeError('Unsupported state schema version: missing settings table')
+            if 'settings' in tables:
+                existing = db.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()
+                if existing is None or existing[0] != '1':
+                    raise RuntimeError(f"Unsupported state schema version: {existing[0] if existing else 'missing'}")
+            schema = """
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS runs (
                   id TEXT PRIMARY KEY, name TEXT NOT NULL, repository TEXT NOT NULL,
@@ -89,12 +102,19 @@ class Store:
                   command TEXT NOT NULL, result TEXT NOT NULL, created REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS attempts_active ON attempts(status,run_id);
                 CREATE INDEX IF NOT EXISTS events_run ON events(run_id,sequence);
-            """)
+            """
+            # Keep first-time initialization atomic across competing clients.
+            # executescript() would implicitly commit this version-check lock.
+            for statement in schema.split(';'):
+                if statement.strip():
+                    db.execute(statement)
             db.execute("INSERT OR IGNORE INTO settings VALUES ('schema_version','1')")
             version = db.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()[0]
             if version != "1":
                 raise RuntimeError(f"Unsupported state schema version: {version}")
             db.execute("INSERT OR IGNORE INTO settings VALUES ('global_workers',?)", (str(global_workers or 2),))
+            db.execute('COMMIT')
+            db.execute("PRAGMA journal_mode=WAL")
         if global_workers is not None:
             with self.transaction() as db:
                 active = db.execute("SELECT COUNT(*) FROM attempts WHERE status IN ('running','prepared')").fetchone()[0]
@@ -228,19 +248,60 @@ class Store:
         finally:
             db.close()
 
-    def status(self, run_id):
-        run = self.get_run(run_id)
+    def status(self, run_id, *, max_bytes=None):
+        """Read one consistent snapshot, optionally bounding history loading.
+
+        The bound covers stored values before JSON transport encoding. The
+        transport must additionally enforce its exact encoded frame limit.
+        """
+        self.validate_run_id(run_id)
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
+            raise ValueError('max_bytes must be a positive integer or None')
         db = self._connect()
+        consumed = 0
+
+        def take(row):
+            nonlocal consumed
+            if max_bytes is not None:
+                for value in row:
+                    # Count without first duplicating a huge string in UTF-8.
+                    size = len(value) if isinstance(value, str) else 16
+                    consumed += size
+                    if consumed > max_bytes:
+                        raise StatusTooLarge('Run history exceeds the response budget; use the CLI status command for full details')
+                    if isinstance(value, str):
+                        consumed += len(value.encode('utf-8')) - size
+                        if consumed > max_bytes:
+                            raise StatusTooLarge('Run history exceeds the response budget; use the CLI status command for full details')
+            return dict(row)
+
         try:
-            checks = [dict(row) for row in db.execute("SELECT * FROM checks WHERE run_id=? ORDER BY id", (run_id,))]
-            events = [dict(row) for row in db.execute("SELECT * FROM events WHERE run_id=? ORDER BY sequence DESC LIMIT 30", (run_id,))][::-1]
+            db.execute('BEGIN')
+            # Workflow prompts and task definitions are not part of status.
+            # Avoid loading them just to discard them from the public result.
+            row = db.execute("SELECT id,name,status,repository,integration,final_head,created,started,deadline,finished,cancel_requested,attempt_count,used_tokens,estimated_tokens,reserved_tokens,error FROM runs WHERE id=?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f'Unknown run: {run_id}')
+            run = take(row)
+            run['repository'] = json.loads(run['repository'])
+            if run['integration'] is not None:
+                run['integration'] = json.loads(run['integration'])
+            tasks = [take(row) for row in db.execute("SELECT run_id,id,status,attempt_count,output,commit_sha,workspace,error FROM tasks WHERE run_id=? ORDER BY rowid", (run_id,))]
+            attempts = [take(row) for row in db.execute("SELECT * FROM attempts WHERE run_id=? ORDER BY created,id", (run_id,))]
+            checks = []
+            for row in db.execute("SELECT * FROM checks WHERE run_id=? ORDER BY id", (run_id,)):
+                check = take(row)
+                check['command'] = json.loads(check['command'])
+                check['result'] = json.loads(check['result'])
+                checks.append(check)
+            events = []
+            for row in db.execute("SELECT * FROM events WHERE run_id=? ORDER BY sequence DESC LIMIT 30", (run_id,)):
+                event = take(row)
+                event['payload'] = json.loads(event['payload'])
+                events.append(event)
+            events.reverse()
         finally:
             db.close()
-        for check in checks:
-            check["command"] = json.loads(check["command"])
-            check["result"] = json.loads(check["result"])
-        for event in events:
-            event["payload"] = json.loads(event["payload"])
         return {
             "id": run["id"], "name": run["name"], "status": run["status"],
             "repository": run["repository"]["root"], "base_sha": run["repository"]["head"],
@@ -251,8 +312,8 @@ class Store:
             "usage": {"observed_tokens": run["used_tokens"], "estimated_unreported_tokens": run["estimated_tokens"],
                       "reserved_tokens": run["reserved_tokens"],
                       "accounted_tokens": run["used_tokens"] + run["estimated_tokens"]},
-            "error": run["error"], "tasks": [{k:v for k,v in t.items() if k != "definition"} for t in self.tasks(run_id)],
-            "attempts": self.attempts(run_id), "checks": checks, "recent_events": events,
+            "error": run["error"], "tasks": tasks,
+            "attempts": attempts, "checks": checks, "recent_events": events,
             "artifacts": str(self.run_dir(run_id)),
         }
 
@@ -283,11 +344,17 @@ class Store:
             self._owned(db, run_id, owner)
             db.execute("UPDATE runs SET integration=? WHERE id=?", (_json(integration),run_id))
 
-    def request_cancel(self, run_id):
-        self.get_run(run_id)
+    def request_cancel(self, run_id, *, summary=False):
+        self.validate_run_id(run_id)
         with self.transaction() as db:
+            if db.execute('SELECT 1 FROM runs WHERE id=?',(run_id,)).fetchone() is None:
+                raise KeyError(f'Unknown run: {run_id}')
             db.execute("UPDATE runs SET cancel_requested=1 WHERE id=? AND status!='accepted'", (run_id,))
             self._event(db,run_id,"cancel.requested")
+            result = dict(db.execute('SELECT id,status,cancel_requested FROM runs WHERE id=?',(run_id,)).fetchone())
+            result['cancel_requested'] = bool(result['cancel_requested'])
+        if summary:
+            return result
         return self.status(run_id)
 
     def stop_reason(self, run_id):
@@ -344,13 +411,18 @@ class Store:
 
     def process_started(self, run_id, owner, pid, start_token, attempt_id=None):
         with self.transaction() as db:
-            self._owned(db,run_id,owner)
+            run=self._owned(db,run_id,owner)
             if attempt_id:
                 a=self._attempt_owned(db,attempt_id,owner)
                 if a['run_id'] != run_id:raise ValueError('Attempt belongs to another run')
+                if a['pid'] is not None:
+                    raise RuntimeError('Cannot replace an uncleared process receipt')
                 db.execute("UPDATE attempts SET pid=?,process_start=? WHERE id=?",(pid,start_token,attempt_id))
             else:
+                if run['process_pid'] is not None:
+                    raise RuntimeError('Cannot replace an uncleared process receipt')
                 db.execute("UPDATE runs SET process_pid=?,process_start=? WHERE id=?",(pid,start_token,run_id))
+            self._event(db,run_id,'process.started',{'pid':pid},attempt_id=attempt_id)
 
     def process_finished(self, run_id, owner, attempt_id=None):
         with self.transaction() as db:
@@ -390,15 +462,38 @@ class Store:
             a=self._attempt_owned(db,attempt_id,owner)
             self._settle(db,a,reported_complete)
 
+    def release_unstarted_reservation(self, attempt_id, owner):
+        """Release an estimate only when dispatch provably never began.
+
+        A persisted dispatch intent, any process receipt (including historical
+        ones), or even an observed zero forbids treating execution as unstarted.
+        Crashes after intent remain conservatively charged as unknown usage.
+        """
+        with self.transaction() as db:
+            a=self._attempt_owned(db,attempt_id,owner)
+            evidence=db.execute("SELECT 1 FROM events WHERE run_id=? AND attempt_id=? AND kind IN ('worker.started','process.started') LIMIT 1",
+                                (a['run_id'],attempt_id)).fetchone()
+            if a['status'] != 'running' or a['pid'] is not None or a['usage_seen'] or evidence:
+                raise RuntimeError('Cannot release an unstarted reservation with execution evidence')
+            if a['usage_settled']:
+                return
+            db.execute("UPDATE runs SET reserved_tokens=reserved_tokens-? WHERE id=?",(a['reservation'],a['run_id']))
+            db.execute("UPDATE attempts SET reservation=0,usage_settled=1 WHERE id=?",(attempt_id,))
+            self._event(db,a['run_id'],'usage.not_started',{'released_tokens':a['reservation']},a['task_id'],attempt_id)
+
     def prepare_result(self, attempt_id, owner, output, commit_sha=None, patch=None):
         with self.transaction() as db:
             a=self._attempt_owned(db,attempt_id,owner)
+            if a['pid'] is not None:
+                raise RuntimeError('Cannot prepare a result with an uncleared process receipt')
             db.execute("UPDATE attempts SET status='prepared',output=?,commit_sha=?,patch=? WHERE id=?",(output,commit_sha,patch,attempt_id))
             self._event(db,a['run_id'],"attempt.prepared",{"commit":commit_sha,"patch":patch},a['task_id'],attempt_id)
 
     def finish_attempt(self, attempt_id, owner, success, error=None, blocked=False):
         with self.transaction() as db:
             a=self._attempt_owned(db,attempt_id,owner)
+            if a['pid'] is not None:
+                raise RuntimeError('Cannot finish an attempt with an uncleared process receipt')
             if success and a['status'] != 'prepared':
                 raise RuntimeError('Cannot complete an attempt before its verified result is prepared')
             self._settle(db,a,False)
